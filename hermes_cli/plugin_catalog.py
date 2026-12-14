@@ -15,7 +15,6 @@ cached copy regardless of age, then falls back to the in-tree copy when no valid
 
 from __future__ import annotations
 
-import copy
 import dataclasses
 import json
 import logging
@@ -310,8 +309,8 @@ _YAML_CACHE_LOCK = threading.Lock()
 def _read_yaml(path: Path) -> Any:
     """Parsed *path* (``{}`` when empty, ``None`` + warning when unreadable). An unchanged file (same
     ``utils.file_cache_version``) is parsed once per process, however many threads read it at once: every
-    install of a default-plugins pass reads the whole in-tree catalog, thousands of files, again; the caller
-    gets its own copy."""
+    install of a default-plugins pass reads the whole in-tree catalog, thousands of files, again; only the builders below
+    see the shared mapping. They construct fresh lists and records for callers."""
     from utils import file_cache_version
     with _YAML_CACHE_LOCK:
         try:
@@ -327,7 +326,7 @@ def _read_yaml(path: Path) -> Any:
         except Exception as exc:
             logger.warning("Plugin catalog: failed to read %s: %s", path, exc)
             return None
-    return copy.deepcopy(data)
+    return data
 
 
 def _removed_from_list(raw_list: Any) -> list[RemovedEntry]:

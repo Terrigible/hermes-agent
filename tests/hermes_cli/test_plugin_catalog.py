@@ -625,3 +625,17 @@ def test_get_catalog_entry_skips_unrelated_yaml_files(tmp_path, monkeypatch):
     parsed.clear()
     assert pc.get_catalog_entry("no-such-plugin", catalog_dir=tmp_path) is None
     assert not any(name.startswith("unrelated-") for name in parsed)
+
+
+def test_named_lookup_reads_only_its_manifest_and_supports_renamed_files(tmp_path, monkeypatch):
+    for name in ("alpha", "beta"):
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(_entry(name)), encoding="utf-8")
+    reads = []
+    read = pc._read_yaml
+    monkeypatch.setattr(pc, "_read_yaml", lambda path: reads.append(path.name) or read(path))
+    entry = pc.get_catalog_entry("beta", tmp_path)
+    assert reads == ["beta.yaml"]
+    entry.capabilities.provides_tools.clear()
+    (tmp_path / "alpha.yaml").rename(tmp_path / "custom.yaml")
+    assert pc.get_catalog_entry("alpha", tmp_path).name == "alpha"
+    assert pc.get_catalog_entry("beta", tmp_path).capabilities.provides_tools == ["t1"]
