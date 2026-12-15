@@ -1467,6 +1467,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # snapshot (and wait() marks it consumed), so give the reader a moment to publish.
             if session._completion_event.wait(_READER_FINAL_DRAIN_WAIT_SECONDS):
                 return
+            join_secret_reader(proc)
             with session._lock:
                 session.mark_exited(rc)
             logger.info(
@@ -1492,11 +1493,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                         fcntl.fcntl(fd, fcntl.F_SETFL, flags)
             except Exception as e:
                 logger.debug("Non-blocking drain failed for %s: %s", session.id, e)
-        with session._lock:
-            session.mark_exited(rc)
-        logger.info("Reconciled session %s: direct child exited with code %s but reader was still blocked "
-                    "(orphaned pipe). Flipped to exited.", session.id, rc)
-        self._move_to_finished(session)
+        # An orphaned stdout pipe can leave us publishing ahead of _finish_reader.
+        join_secret_reader(proc)
+        self._finish_exited(session, rc)
+        logger.info("Reconciled session %s: direct child exited with code %s (orphaned pipe).", session.id, rc)
 
     @staticmethod
     def _status_head(session: ProcessSession) -> dict:
