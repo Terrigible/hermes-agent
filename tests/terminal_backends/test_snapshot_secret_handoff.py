@@ -12,14 +12,33 @@ import glob
 import os
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from terminal_backends.environment import shell_state_scope
 from terminal_backends.local import LocalEnvironment
+from terminal_backends.local_secret_handoff import SecretHandoff, join_secret_reader
 from tests.waiting import wait_until
 
 pytestmark = pytest.mark.platforms("posix")
+
+
+@pytest.mark.parametrize("terminated", [False, True])
+def test_shell_exit_with_another_writer_keeps_only_complete_dumps(tmp_path, terminated):
+    handoff = SecretHandoff()
+    writer, reader = handoff.start_reader(str(tmp_path / "snapshot"), "gen")
+    proc = SimpleNamespace(_hermes_secret_reader=reader, poll=lambda: 0)
+    try:
+        # The direct child has exited but a descendant still owns the write end.
+        os.write(writer, b'TEST_TOKEN=declare -x TEST_TOKEN="sample"\0' + (b"\0" if terminated else b""))
+        join_secret_reader(proc)
+        assert not reader.is_alive()
+        assert handoff.names() == ({"TEST_TOKEN"} if terminated else set())
+        assert not os.get_inheritable(writer)  # only the intended shell receives it via pass_fds
+    finally:
+        os.close(writer)
+        reader.join(5)
 
 
 def _snapshot_text(env: LocalEnvironment) -> str:
