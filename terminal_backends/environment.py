@@ -126,6 +126,20 @@ def get_activity_callback() -> Callable[[str], None] | None:
     return getattr(_activity_callback_local, "callback", None)
 
 
+def _wait_for_drain_or_tick(drain: threading.Thread, interval: float, deadline: float, fast_until: float) -> float:
+    """Wake on stdout EOF, retaining bounded polls for redirects and inherited pipes."""
+    delay = min(interval, max(0.0, deadline - time.monotonic()))
+    if drain.is_alive():
+        drain.join(timeout=delay)
+        if not drain.is_alive():
+            # EOF often beats waitpid by a few microseconds. Start the backoff
+            # over once, then poll normally if the child closed stdout early.
+            return 0.002
+    else:
+        time.sleep(delay)
+    return min(interval * 1.5, 0.2) if time.monotonic() >= fast_until else interval
+
+
 def touch_activity_if_due(state: dict, label: str) -> None:
     """Fire the activity callback at most once every ``state['interval']`` (default 10 s).
     *state* holds ``last_touch``/``start`` monotonic timestamps. Swallows all exceptions."""
@@ -581,7 +595,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                         return handed
                     drain_stop.clear()
                     drain_thread = _start_drain_thread(proc, output, drain_stop)
-                if time.monotonic() > deadline:
+                if time.monotonic() >= deadline:
                     trace.timed_out()
                     _kill_and_join()
                     rendered = output.render(suffix=f"\n[Command timed out after {timeout}s]")
@@ -591,9 +605,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     return {**self._finalize_wait_result(output, rendered, 124), "hermes_timed_out": True}
                 touch_activity_if_due(_activity_state, "terminal command running")
                 trace.heartbeat()
-                time.sleep(_poll_sleep)
-                if _poll_sleep < 0.2 and time.monotonic() >= _fast_until:
-                    _poll_sleep = min(_poll_sleep * 1.5, 0.2)
+                _poll_sleep = _wait_for_drain_or_tick(drain_thread, _poll_sleep, deadline, _fast_until)
         except (KeyboardInterrupt, SystemExit):
             trace.exception_exit()
             try:
