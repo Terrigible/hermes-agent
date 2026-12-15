@@ -2410,7 +2410,7 @@ def cmd_console(args):
 _BUILTIN_SUBCOMMANDS = frozenset(
     {
         "acp", "approvals", "auth", "backup", "bundles", "checkpoints", "cloud", "codex-runtime", "completion",
-        "clipboard", "computer-use", "connectors",
+        "clipboard", "computer-use", "connectors", "connector-transfer",
         "config", "console", "cron", "curator", "dashboard", "serve", "debug", "doctor",
         "dump", "egress", "fallback", "gateway", "hooks", "import", "insights",
         "gui", "desktop", "kanban", "login", "logout", "logs", "lsp", "mcp", "memory", "migrate", "moa",
@@ -3012,7 +3012,7 @@ _CLI_GROUPS = (
     (("tools",), lambda sp, p: attach_from("hermes_cli.subcommands.tools", "build_tools_parser", sp, cmd_tools=cmd_tools)),
     (("computer-use",), lambda sp, p: attach_from("hermes_cli.subcommands.computer_use", "build_computer_use_parser", sp)),
     (("mcp",), lambda sp, p: attach_from("hermes_cli.subcommands.mcp", "build_mcp_parser", sp, cmd_mcp=cmd_mcp)),
-    (("connectors",), lambda sp, p: attach_from("hermes_cli.subcommands.connectors", "build_connectors_parser", sp)),
+    (("connectors", "connector-transfer"), lambda sp, p: attach_from("hermes_cli.subcommands.connectors", "build_connectors_parser", sp)),
     (("sessions",), lambda sp, p: _attach_sessions(sp)),
     (("insights",), lambda sp, p: attach_from("hermes_cli.subcommands.insights", "build_insights_parser", sp, cmd_insights=cmd_insights)),
     (("usage",), lambda sp, p: attach_from("hermes_cli.subcommands.usage", "build_usage_parser", sp)),
@@ -3046,11 +3046,11 @@ _GROUP_COMMAND_NAMES = frozenset(name for names, _ in _CLI_GROUPS for name in na
 
 def _parses_as_chat_only(argv: list[str]) -> bool:
     """True when a tree holding only ``chat`` can stand in for the whole tree on *argv* (a TUI launch,
-    chat flags the fast chat path does not take): the whole tree would register no plugin command,
-    and no token names another command. ``--help`` lists every command, so it never qualifies."""
-    if "-h" in argv or "--help" in argv or _plugin_cli_discovery_needed():
+    chat flags the fast chat path does not take): no ``--help``, no leading bare unknown command,
+    no plugin CLI command needed, and no token naming another built-in group."""
+    if "-h" in argv or "--help" in argv or (argv and not argv[0].startswith("-") and argv[0] != "chat"):
         return False
-    return not any(token in _GROUP_COMMAND_NAMES for token in argv)
+    return not _plugin_cli_discovery_needed() and not any(token in _GROUP_COMMAND_NAMES for token in argv)
 
 
 def _build_cli_parser(command: str | None = None):
