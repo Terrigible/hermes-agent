@@ -112,6 +112,12 @@ def bound_call_abandoned(event: threading.Event) -> Generator[None]:
         call_abandoned.reset(token)
 
 
+def _tool_wait_targets() -> tuple[int, ...]:
+    tid = threading.get_ident()
+    owner = acting_for_tid.get()
+    return (tid, owner) if owner is not None and owner != tid else (tid,)
+
+
 class InterruptibleEvent(threading.Event):
     """A completion shared by many observers. Only a tool wait reacts to its own stop or steer."""
 
@@ -121,17 +127,16 @@ class InterruptibleEvent(threading.Event):
 
     def set(self) -> None:
         super().set()
+        # Publishers can hold registry/session locks here. Never acquire those under _lock.
         with self._changed:
             self._changed.notify_all()
 
     def wait_for_tool(self, timeout: float) -> None:
         """Wake the caller to recheck its signals without publishing a false completion."""
-        tid = threading.get_ident()
-        owner = acting_for_tid.get()
-        targets = (tid, owner) if owner is not None and owner != tid else (tid,)
+        targets = _tool_wait_targets()
 
         def ready() -> bool:
-            return self.is_set() or tid in _yield_threads or any(t in _interrupted_threads for t in targets)
+            return self.is_set() or any(t in _yield_threads or t in _interrupted_threads for t in targets)
 
         # Register and check under the signal lock so a request between the
         # tool's last check and this wait cannot be lost. Only the caller consumes it.
@@ -209,6 +214,15 @@ def consume_yield(thread_id: int | None) -> bool:
             _yield_threads.discard(thread_id)
             return True
         return False
+
+
+def consume_tool_yield() -> bool:
+    """A steer to either the deadline worker or its owner releases the same wait."""
+    requested = False
+    for tid in _tool_wait_targets():
+        if consume_yield(tid):
+            requested = True
+    return requested
 
 
 def run_if_not_interrupted(callback: Callable[[], None]) -> bool:
