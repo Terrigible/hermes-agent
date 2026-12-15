@@ -14,6 +14,7 @@ variables, arrays and attributes included, as before.
 from __future__ import annotations
 
 import os
+import selectors
 import threading
 import uuid
 from collections import OrderedDict
@@ -31,9 +32,38 @@ _PENDING_KEPT = 8
 _GEN_PREFIX = b"__hermes_sgen="
 
 
+class _SecretReader(threading.Thread):
+    """Wake a blocked pipe read when the shell exits, even if another writer survives."""
+
+    def __init__(self, collect, read_fd: int, path: str, generation: str) -> None:
+        self._wake_lock = threading.Lock()
+        self._wake_read, self._wake_write = os.pipe()
+        super().__init__(target=collect, args=(read_fd, path, generation, self._wake_read),
+                         name="hermes-secret-handoff", daemon=True)
+
+    def request_finish(self) -> None:
+        # The normal reader, poll and wait can all observe the same exit.
+        with self._wake_lock:
+            if self._wake_write >= 0:
+                os.close(self._wake_write)
+                self._wake_write = -1
+
+    def run(self) -> None:
+        try:
+            super().run()
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        self.request_finish()
+        os.close(self._wake_read)
+
+
 def join_secret_reader(proc) -> None:
     """Finish collecting exports before the command's owner reports completion."""
     if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
+        if proc.poll() is not None:
+            reader.request_finish()
         reader.join(timeout=2)
 
 
@@ -148,35 +178,51 @@ class SecretHandoff:
         return fd, _pipe_with(script.encode("utf-8", "surrogateescape"))
 
     def start_reader(self, snapshot_path: str, generation: str) -> tuple[int, threading.Thread]:
-        """Open the channel for one spawn: returns the inheritable write fd to hand the child and the
+        """Open the channel for one spawn: returns the write fd to pass only to this child and the
         reader thread (already running) that records what arrives as *generation* of *snapshot_path*.
         The thread must run while the child does, since a pipe holds only ~64 KB before the writer
         blocks."""
         read_fd, write_fd = os.pipe()
-        os.set_inheritable(write_fd, True)
-        # health: allow HX012 -- reads one pipe into this object; no secret scope, config or home is read
-        reader = threading.Thread(
-            target=self._collect, args=(read_fd, snapshot_path, generation), name="hermes-secret-handoff",
-            daemon=True)
-        reader.start()
+        # Popen(pass_fds=...) grants access in the child. An inheritable fd here
+        # would also let unrelated concurrent spawns hold the pipe open.
+        reader = None
+        try:
+            reader = _SecretReader(self._collect, read_fd, snapshot_path, generation)
+            reader.start()
+        except BaseException:
+            if reader is not None:
+                reader.close()
+            os.close(read_fd)
+            os.close(write_fd)
+            raise
         return write_fd, reader
 
-    def _collect(self, read_fd: int, snapshot_path: str, generation: str) -> None:
+    def _collect(self, read_fd: int, snapshot_path: str, generation: str, wake_fd: int) -> None:
         """Read to the closing empty record or EOF, then keep the set under its generation. Eviction
         never drops the generation the file on disk names, so failed publishes cannot push out the
         dump the next command needs."""
-        data = b""
+        data = bytearray()
         try:
-            while len(data) <= _MAX_HANDOFF_BYTES and not (data == b"\0" or data.endswith(b"\0\0")):
-                chunk = os.read(read_fd, 65536)
-                if not chunk:
-                    break
-                data += chunk
+            # Both fds are POSIX pipes. poll handles high fds without opening another fd.
+            os.set_blocking(read_fd, False)
+            with selectors.PollSelector() as ready:
+                ready.register(read_fd, selectors.EVENT_READ)
+                ready.register(wake_fd, selectors.EVENT_READ)
+                while len(data) <= _MAX_HANDOFF_BYTES and not (data == b"\0" or data.endswith(b"\0\0")):
+                    if not ready.select():
+                        continue
+                    try:
+                        chunk = os.read(read_fd, 65536)
+                    except BlockingIOError:
+                        break  # exit wakeup and no buffered bytes left
+                    if not chunk:
+                        break
+                    data.extend(chunk)
         except OSError:
             return
         finally:
             os.close(read_fd)
-        decls = _parse_records(data)
+        decls = _parse_records(bytes(data))
         if decls is None:
             return
         with self._lock:
