@@ -127,8 +127,13 @@ def _pipe_with(data: bytes) -> int:
     if len(data) <= 4096:  # fits the pipe buffer on every POSIX host: no thread needed
         feed()
     else:
-        # health: allow HX012 -- writes bytes already in hand to a pipe; reads no scope, config or home
-        threading.Thread(target=feed, name="hermes-secret-restore", daemon=True).start()
+        try:
+            # health: allow HX012 -- writes bytes already in hand to a pipe; reads no scope, config or home
+            threading.Thread(target=feed, name="hermes-secret-restore", daemon=True).start()
+        except RuntimeError:
+            os.close(read_fd)
+            os.close(write_fd)
+            raise
     return read_fd
 
 
@@ -160,22 +165,27 @@ class SecretHandoff:
         and a pipe that carries the declarations of the dump that file names: ``(snapshot fd, pipe
         read fd)``, both for the child. Choosing both here, from one open file, means a newer publish
         cannot slip between them. No file: ``/dev/null`` and an empty pipe."""
-        script = ""
-        fd = -1
         for path in snapshot_paths:
             try:
                 fd = os.open(path, os.O_RDONLY)
             except OSError:
                 continue
+            break
+        else:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            path = None
+        try:
+            if path is None:
+                return fd, _pipe_with(b"")
             generation = _named_generation(fd)
             skipped = set(skip)
             with self._lock:
                 decls = self._by_snapshot.get(path, {}).get(generation, {}) if generation else {}
                 script = "".join(f"{d}\n" for n, d in decls.items() if n not in skipped)
-            break
-        if fd < 0:
-            fd = os.open(os.devnull, os.O_RDONLY)
-        return fd, _pipe_with(script.encode("utf-8", "surrogateescape"))
+            return fd, _pipe_with(script.encode("utf-8", "surrogateescape"))
+        except BaseException:
+            os.close(fd)
+            raise
 
     def start_reader(self, snapshot_path: str, generation: str) -> tuple[int, threading.Thread]:
         """Open the channel for one spawn: returns the write fd to pass only to this child and the
