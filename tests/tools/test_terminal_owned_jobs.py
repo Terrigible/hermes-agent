@@ -182,8 +182,19 @@ def test_a_command_yielded_to_background_keeps_its_group_until_the_job_ends(monk
     registry = ProcessRegistry()
     gate, started = tmp_path / "gate", tmp_path / "started"
     adopted = []
+    shell_state_waits = []
 
     def handler(proc, output_so_far, held_back):
+        # The shell cannot publish its exports until the gate opens. Only the
+        # finishing job may wait for them, never the user redirecting it.
+        reader = proc._hermes_secret_reader
+        join = reader.join
+
+        def observe_join(*args, **kwargs):
+            shell_state_waits.append(proc.poll())
+            return join(*args, **kwargs)
+
+        monkeypatch.setattr(reader, "join", observe_join)
         adopted.append(registry.adopt_local(proc, command="wait for gate", cwd=str(tmp_path)))
         return {"output": output_so_far, "returncode": None}
 
@@ -202,6 +213,7 @@ def test_a_command_yielded_to_background_keeps_its_group_until_the_job_ends(monk
     gate.touch()
     wait_until(lambda: ("release", [session.pid]) in calls, timeout=15, what="the adopted job's release")
     assert calls.count(("release", [session.pid])) == 1, calls
+    assert shell_state_waits == [0], "wait for the shell snapshot only after the job exits"
 
 
 @pytest.mark.parametrize("jobs_outlive_host", [False, True], ids=["owned-jobs", "gateway"])
