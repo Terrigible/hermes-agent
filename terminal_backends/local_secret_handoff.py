@@ -31,6 +31,12 @@ _PENDING_KEPT = 8
 _GEN_PREFIX = b"__hermes_sgen="
 
 
+def join_secret_reader(proc) -> None:
+    """Finish collecting exports before the command's owner reports completion."""
+    if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
+        reader.join(timeout=2)
+
+
 def profile_secret_names() -> tuple[str, ...]:
     """Env names the served profile's ``.env`` and external secret sources define. ``.env`` is
     secrets-only, so these are credentials whatever they are called (``PORTAL_CLIENT_SECRET``
