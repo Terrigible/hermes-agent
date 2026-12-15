@@ -204,7 +204,7 @@ _creation_locks: dict[str, threading.Lock] = {}  # Per-task locks for sandbox cr
 _creation_locks_lock = threading.Lock()  # Protects _creation_locks dict itself
 _calls_in_flight: dict[str, int] = {}  # Foreground calls running per env key; the reaper skips these
 _cleanup_thread = None
-_cleanup_running = False
+_cleanup_stop = threading.Event()
 
 # Once-per-process guard for the docker orphan reaper.
 _docker_orphan_reaper_ran = False
@@ -1055,30 +1055,28 @@ def _get_env_config() -> dict[str, Any]:
 
 def _cleanup_thread_worker():
     """Background thread worker that periodically cleans up inactive environments."""
-    while _cleanup_running:
+    while not _cleanup_stop.is_set():
         with _quiet("Error in cleanup thread", level=logging.WARNING):
             _cleanup_inactive_envs(_get_env_config()["lifetime_seconds"])
-        for _ in range(60):
-            if not _cleanup_running:
-                break
-            time.sleep(1)
+        # An idle worker should never hold up a one-shot CLI's exit.
+        if _cleanup_stop.wait(60):
+            return
 
 
 def _start_cleanup_thread():
     """Start the background cleanup thread if not already running."""
-    global _cleanup_thread, _cleanup_running
+    global _cleanup_thread
 
     with _env_lock:
         if _cleanup_thread is None or not _cleanup_thread.is_alive():
-            _cleanup_running = True
+            _cleanup_stop.clear()
             _cleanup_thread = threading.Thread(target=_cleanup_thread_worker, daemon=True)
             _cleanup_thread.start()
 
 
 def _stop_cleanup_thread():
     """Stop the background cleanup thread."""
-    global _cleanup_running
-    _cleanup_running = False
+    _cleanup_stop.set()
     if _cleanup_thread is not None:
         try:
             _cleanup_thread.join(timeout=5)

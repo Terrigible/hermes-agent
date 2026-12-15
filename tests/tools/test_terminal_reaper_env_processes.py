@@ -9,6 +9,7 @@ closed after ``lifetime_seconds`` and its poller kept polling the closed environ
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -20,6 +21,25 @@ from terminal_backends.lifecycle import _cleanup_inactive_envs, _evict_environme
 
 RAW_ID = "20261014_014945_b75b1f"
 ENV_KEY = f"session:{RAW_ID}"
+
+
+def test_idle_reaper_shutdown_does_not_accumulate_timer_ticks(monkeypatch):
+    """Exercise several idle shutdowns so the bound allows seconds of scheduling slack."""
+    reaped = threading.Event()
+    monkeypatch.setattr(tt, "_get_env_config", lambda: {"lifetime_seconds": 300})
+    monkeypatch.setattr(tt, "_cleanup_inactive_envs", lambda _lifetime: reaped.set())
+    elapsed = 0.0
+    for _ in range(5):
+        reaped.clear()
+        tt._start_cleanup_thread()
+        try:
+            assert reaped.wait(5), "a restarted worker must still run its initial sweep"
+        finally:
+            start = time.monotonic()
+            tt._stop_cleanup_thread()
+            elapsed += time.monotonic() - start
+        assert not tt._cleanup_thread.is_alive()
+    assert elapsed < 3, "the idle sweep timer delayed shutdown on every run"
 
 
 class _PolledForever(BaseException):
