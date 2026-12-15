@@ -1666,27 +1666,27 @@ class LocalEnvironment(HostEnvShell):
         session_id = getattr(self, "_session_id", "")
         token = _secret_fd_token(session_id)
         secret_fd, source_fd, restore_fd, secret_reader = -1, -1, -1, None
-        if handoff is not None and token in cmd_string:
-            # This session's secret exports ride the command's own env, never the snapshot file;
-            # the dump writes the new set to the pipe (``local_secret_handoff``, #62336). Names the
-            # wrapper save/restores (declared key holders, profile passthrough) take the run env's
-            # value, exactly as when the snapshot carried them, so a scrubbed key stays scrubbed.
-            if not login:
-                source_fd, restore_fd = handoff.open_source(
-                    self._shell_state_paths(), skip=self._snapshot_excluded_passthrough_names())
-                cmd_string = (cmd_string.replace(_secret_src_token(session_id), str(source_fd))
-                              .replace(_secret_restore_token(session_id), str(restore_fd)))
-            generation = handoff.new_generation()
-            secret_fd, secret_reader = handoff.start_reader(self._snapshot_write_path(login), generation)
-            cmd_string = cmd_string.replace(token, str(secret_fd)).replace(_secret_gen_token(session_id), generation)
-        # Login invocations (init_session's env snapshot) source the user's rc /
-        # custom init files so nvm/asdf/pyenv land on PATH in the snapshot; then the
-        # spawn env's dirs a resetting profile dropped are re-appended (#56634).
-        if login:
-            cmd_string = _append_dropped_path_entries(cmd_string, run_env.get("PATH", ""))
-            cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
         command_file = None
         try:
+            if handoff is not None and token in cmd_string:
+                # This session's secret exports ride the command's own env, never the snapshot file;
+                # the dump writes the new set to the pipe (``local_secret_handoff``, #62336). Names the
+                # wrapper save/restores (declared key holders, profile passthrough) take the run env's
+                # value, exactly as when the snapshot carried them, so a scrubbed key stays scrubbed.
+                if not login:
+                    source_fd, restore_fd = handoff.open_source(
+                        self._shell_state_paths(), skip=self._snapshot_excluded_passthrough_names())
+                    cmd_string = (cmd_string.replace(_secret_src_token(session_id), str(source_fd))
+                                  .replace(_secret_restore_token(session_id), str(restore_fd)))
+                generation = handoff.new_generation()
+                secret_fd, secret_reader = handoff.start_reader(self._snapshot_write_path(login), generation)
+                cmd_string = cmd_string.replace(token, str(secret_fd)).replace(_secret_gen_token(session_id), generation)
+            # Login invocations (init_session's env snapshot) source the user's rc /
+            # custom init files so nvm/asdf/pyenv land on PATH in the snapshot; then the
+            # spawn env's dirs a resetting profile dropped are re-appended (#56634).
+            if login:
+                cmd_string = _append_dropped_path_entries(cmd_string, run_env.get("PATH", ""))
+                cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
             # Git Bash can silently truncate -c at 8,186 Unicode code points.
             # Leave some headroom and count the complete script, including login init.
             if _IS_WINDOWS and len(cmd_string) > 8_000:
