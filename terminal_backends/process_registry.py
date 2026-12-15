@@ -45,6 +45,7 @@ from terminal_backends.process_registry_env_log import (
     fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
 from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
 from terminal_backends.process_registry_wait import ProcessLingerMixin, max_wait_timeout
+from tools.context import InterruptibleEvent
 from tools.process_registry_stdin import send_pty_eof, write_pty
 
 logger = logging.getLogger(__name__)
@@ -185,7 +186,7 @@ class ProcessSession:
     _watch_cooldown_until: float = field(default=0.0, repr=False)
     _watch_strike_candidate: bool = field(default=False, repr=False)
     _watch_consecutive_strikes: int = field(default=0, repr=False)
-    _completion_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _completion_event: InterruptibleEvent = field(default_factory=InterruptibleEvent, repr=False)
     _finish_claimed: bool = field(default=False, repr=False)
     _receipt_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     # The last stop of ``systemd_unit`` failed, so its descendants may still be alive; bulk
@@ -1611,7 +1612,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            session._completion_event.wait(timeout=min(1.0, remaining))
+            session._completion_event.wait_for_tool(timeout=min(1.0, remaining))
         result = {
             "status": "timeout", "command": session.command, "output": output_tail(session, 1000),
             # Not a failure — models re-issued identical waits after misreading this as an error.
