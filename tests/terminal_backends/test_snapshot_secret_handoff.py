@@ -64,6 +64,68 @@ def test_failed_shell_setup_closes_already_open_descriptors(monkeypatch, tmp_pat
         environment.cleanup()
 
 
+def test_interrupted_start_leaves_the_running_reader_its_descriptors(monkeypatch, tmp_path):
+    handoff = SecretHandoff()
+    entered, release = threading.Event(), threading.Event()
+    collect = handoff._collect
+    start = threading.Thread.start
+    workers = []
+    owned = []
+
+    def paused(read_fd, path, generation, wake_fd):
+        owned.extend([read_fd, wake_fd])
+        entered.set()
+        release.wait(5)
+        collect(read_fd, path, generation, wake_fd)
+
+    def interrupt(worker):
+        workers.append(worker)
+        start(worker)
+        assert entered.wait(5)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(handoff, "_collect", paused)
+    monkeypatch.setattr(threading.Thread, "start", interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            handoff.start_reader(str(tmp_path / "snapshot"), "gen")
+        for fd in owned:
+            os.fstat(fd)  # still owned by the paused collector
+    finally:
+        release.set()
+        workers[0].join(5)
+    assert not workers[0].is_alive()
+
+
+def test_interrupted_start_releases_a_blocked_restore_writer(monkeypatch):
+    start = threading.Thread.start
+    workers = []
+    pair = os.pipe()
+    files = SimpleNamespace(**vars(os))
+    files.pipe = lambda: pair
+
+    def interrupt(worker):
+        workers.append(worker)
+        start(worker)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(local_secret_handoff, "os", files)
+    monkeypatch.setattr(threading.Thread, "start", interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            local_secret_handoff._pipe_with(b"x" * (1024 * 1024))
+        try:
+            os.fstat(pair[0])
+        except OSError as exc:
+            assert exc.errno == errno.EBADF
+        else:
+            os.close(pair[0])
+            pytest.fail("an abandoned read end can strand the writer")
+    finally:
+        workers[0].join(5)
+    assert not workers[0].is_alive()
+
+
 @pytest.mark.parametrize("terminated", [False, True])
 def test_shell_exit_with_another_writer_keeps_only_complete_dumps(tmp_path, terminated):
     handoff = SecretHandoff()
