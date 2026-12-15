@@ -23,23 +23,35 @@ RAW_ID = "20261014_014945_b75b1f"
 ENV_KEY = f"session:{RAW_ID}"
 
 
-def test_idle_reaper_shutdown_does_not_accumulate_timer_ticks(monkeypatch):
-    """Exercise several idle shutdowns so the bound allows seconds of scheduling slack."""
-    reaped = threading.Event()
+def test_idle_reaper_shutdown_wakes_the_timer_and_allows_restart(monkeypatch):
+    """Simulate one timer expiry, then stop each worker while it waits for the next."""
+    idle = threading.Event()
+    sweeps = []
+    wakeups = []
+
+    class SweepTimer(threading.Event):
+        def wait(self, timeout=None):
+            if len(sweeps) == 1:
+                return False
+            idle.set()
+            stopped = super().wait(timeout)
+            wakeups.append(stopped)
+            return stopped
+
+    monkeypatch.setattr(tt, "_cleanup_stop", SweepTimer())
     monkeypatch.setattr(tt, "_get_env_config", lambda: {"lifetime_seconds": 300})
-    monkeypatch.setattr(tt, "_cleanup_inactive_envs", lambda _lifetime: reaped.set())
-    elapsed = 0.0
-    for _ in range(5):
-        reaped.clear()
+    monkeypatch.setattr(tt, "_cleanup_inactive_envs", sweeps.append)
+    for _ in range(2):
+        idle.clear()
+        sweeps.clear()
         tt._start_cleanup_thread()
         try:
-            assert reaped.wait(5), "a restarted worker must still run its initial sweep"
+            assert idle.wait(5)
         finally:
-            start = time.monotonic()
             tt._stop_cleanup_thread()
-            elapsed += time.monotonic() - start
         assert not tt._cleanup_thread.is_alive()
-    assert elapsed < 3, "the idle sweep timer delayed shutdown on every run"
+        assert sweeps == [300, 300]
+    assert wakeups == [True, True]
 
 
 class _PolledForever(BaseException):
