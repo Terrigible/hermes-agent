@@ -75,6 +75,41 @@ class TestWaitYieldRelease:
         finally:
             context.set_interrupt(False, tid)
 
+    @pytest.mark.parametrize("signal", ["yield", "interrupt"])
+    def test_deadline_worker_honours_signal_to_owner(self, registry, monkeypatch, signal):
+        session = ProcessSession(id="proc_owner", command="build")
+        registry._running[session.id] = session
+        owner = threading.get_ident()
+        waiting = threading.Event()
+        wait = session._completion_event.wait_for_tool
+        result = {}
+
+        def announce_wait(timeout):
+            waiting.set()
+            wait(timeout)
+
+        def worker():
+            context.acting_for_tid.set(owner)
+            result.update(registry.wait(session.id, timeout=1))
+
+        monkeypatch.setattr(session._completion_event, "wait_for_tool", announce_wait)
+        thread = threading.Thread(target=worker)
+        thread.start()
+        try:
+            assert waiting.wait(5)
+            if signal == "yield":
+                context.request_yield(owner)
+            else:
+                context.set_interrupt(True, owner)
+            thread.join(5)
+            assert result["status"] == "interrupted"
+            assert not context.consume_yield(owner)
+            assert not session._completion_event.is_set()
+            assert registry.poll(session.id)["status"] == "running"
+        finally:
+            context.set_interrupt(False, owner)
+            thread.join(5)
+
     def test_yield_releases_wait_and_keeps_process_running(self, registry):
         import time
 
