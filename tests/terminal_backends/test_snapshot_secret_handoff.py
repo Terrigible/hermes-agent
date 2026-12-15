@@ -8,6 +8,7 @@ run the real local backend and real bash, and read the file itself.
 
 from __future__ import annotations
 
+import errno
 import glob
 import os
 import threading
@@ -16,12 +17,51 @@ from types import SimpleNamespace
 
 import pytest
 
+from terminal_backends import local_secret_handoff
 from terminal_backends.environment import shell_state_scope
 from terminal_backends.local import LocalEnvironment
 from terminal_backends.local_secret_handoff import SecretHandoff, join_secret_reader
 from tests.waiting import wait_until
 
 pytestmark = pytest.mark.platforms("posix")
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3], ids=["restore", "dump", "wakeup"])
+def test_failed_shell_setup_closes_already_open_descriptors(monkeypatch, tmp_path, fail_at):
+    environment = LocalEnvironment(cwd=str(tmp_path), timeout=10)
+    token = environment._secret_dump_args()["secret_fd"]
+    acquired = []
+    calls = 0
+
+    def open_file(*args):
+        fd = os.open(*args)
+        acquired.append(fd)
+        return fd
+
+    def pipe():
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise OSError(errno.EMFILE, "Too many open files")
+        pair = os.pipe()
+        acquired.extend(pair)
+        return pair
+
+    files = SimpleNamespace(**vars(os))
+    files.open, files.pipe = open_file, pipe
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(local_secret_handoff, "os", files)
+            with pytest.raises(OSError) as error:
+                environment._run_bash(f"true # {token}")
+        assert error.value.errno == errno.EMFILE
+        assert acquired
+        for fd in acquired:
+            with pytest.raises(OSError) as closed:
+                os.fstat(fd)
+            assert closed.value.errno == errno.EBADF
+    finally:
+        environment.cleanup()
 
 
 @pytest.mark.parametrize("terminated", [False, True])
