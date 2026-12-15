@@ -32,6 +32,34 @@ class _TestableEnv(BaseEnvironment):
         pass
 
 
+def test_eof_wakes_a_backed_off_wait_and_gets_one_fast_retry(monkeypatch):
+    now = 0.0
+    eof = 0.347
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def join(timeout):
+        advance(min(timeout, max(0, eof - now)))
+
+    monkeypatch.setattr(environment, "time", SimpleNamespace(monotonic=lambda: now, sleep=advance))
+    drain = SimpleNamespace(is_alive=lambda: now < eof, join=join)
+    monkeypatch.setattr(environment, "_start_drain_thread", lambda *_: drain)
+    polls = []
+
+    def poll():
+        if now >= eof:
+            polls.append(now)
+        return 0 if len(polls) == 3 else None
+
+    proc = MagicMock(stdout=None, returncode=0, poll=poll)
+    assert _TestableEnv()._wait_for_process(proc, timeout=1)["returncode"] == 0
+    assert polls[0] == pytest.approx(eof)
+    assert 0 < polls[1] - eof < 0.001
+    assert polls[2] - polls[1] >= 0.002  # stdout can close long before exit
+
+
 def test_closed_stdout_still_obeys_the_command_deadline(monkeypatch):
     """A process can close stdout, keep running, and exit just after its deadline."""
     now = 0.0
