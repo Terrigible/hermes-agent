@@ -6,11 +6,13 @@ init_session() failure handling, and the CWD marker contract.
 
 import os
 import shutil
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from terminal_backends import sudo as terminal_tool_sudo
+from terminal_backends import environment
 from terminal_backends.environment import BaseEnvironment
 from terminal_backends.environment_output import _BoundedOutputCollector
 
@@ -28,6 +30,23 @@ class _TestableEnv(BaseEnvironment):
 
     def cleanup(self):
         pass
+
+
+def test_closed_stdout_still_obeys_the_command_deadline(monkeypatch):
+    """A process can close stdout, keep running, and exit just after its deadline."""
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=advance)
+    monkeypatch.setattr(environment, "time", clock)
+    proc = MagicMock(stdout=None, returncode=0)
+    proc.poll.side_effect = lambda: 0 if now > 0.501 else None
+    result = _TestableEnv()._wait_for_process(proc, timeout=0.5)
+    assert result["returncode"] == 124 and result["hermes_timed_out"]
+    proc.kill.assert_called_once()
 
 
 def test_prepare_command_uses_selected_environment_for_nopasswd(monkeypatch):
