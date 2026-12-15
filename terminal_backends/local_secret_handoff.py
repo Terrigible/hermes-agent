@@ -32,14 +32,43 @@ _PENDING_KEPT = 8
 _GEN_PREFIX = b"__hermes_sgen="
 
 
-class _SecretReader(threading.Thread):
+class _PipeWorker(threading.Thread):
+    """Thread.start can be interrupted after dispatch, even before run begins.
+
+    Either the worker or the failed starter takes responsibility for the worker's
+    descriptors. A late worker must not touch numbers the starter already released.
+    """
+
+    def __init__(self, fd: int, target, name: str) -> None:
+        super().__init__(target=target, name=name, daemon=True)
+        self._fd = fd
+        self._ownership = threading.Lock()
+
+    def claim(self) -> bool:
+        # One-shot claim. The descriptor never changes hands again.
+        return self._ownership.acquire(blocking=False)
+
+    def run(self) -> None:
+        if self.claim():
+            try:
+                super().run()
+            finally:
+                self.close()
+
+    def close(self) -> None:
+        os.close(self._fd)
+
+
+class _SecretReader(_PipeWorker):
     """Wake a blocked pipe read when the shell exits, even if another writer survives."""
 
     def __init__(self, collect, read_fd: int, path: str, generation: str) -> None:
+        def receive() -> None:
+            collect(read_fd, path, generation, self._wake_read)
+
+        super().__init__(read_fd, receive, "hermes-secret-handoff")
         self._wake_lock = threading.Lock()
         self._wake_read, self._wake_write = os.pipe()
-        super().__init__(target=collect, args=(read_fd, path, generation, self._wake_read),
-                         name="hermes-secret-handoff", daemon=True)
 
     def request_finish(self) -> None:
         # The normal reader, poll and wait can all observe the same exit.
@@ -48,13 +77,8 @@ class _SecretReader(threading.Thread):
                 os.close(self._wake_write)
                 self._wake_write = -1
 
-    def run(self) -> None:
-        try:
-            super().run()
-        finally:
-            self.close()
-
     def close(self) -> None:
+        super().close()
         self.request_finish()
         os.close(self._wake_read)
 
@@ -121,19 +145,21 @@ def _pipe_with(data: bytes) -> int:
                 view = view[os.write(write_fd, view):]
         except OSError:
             pass
-        finally:
-            os.close(write_fd)
 
-    if len(data) <= 4096:  # fits the pipe buffer on every POSIX host: no thread needed
-        feed()
-    else:
-        try:
-            # health: allow HX012 -- writes bytes already in hand to a pipe; reads no scope, config or home
-            threading.Thread(target=feed, name="hermes-secret-restore", daemon=True).start()
-        except RuntimeError:
-            os.close(read_fd)
+    writer = None
+    try:
+        if len(data) <= 4096:  # fits the pipe buffer on every POSIX host: no thread needed
+            feed()
+        else:
+            writer = _PipeWorker(write_fd, feed, "hermes-secret-restore")
+            writer.start()
+    except BaseException:
+        os.close(read_fd)
+        if writer is None or writer.claim():
             os.close(write_fd)
-            raise
+        raise
+    if writer is None:
+        os.close(write_fd)
     return read_fd
 
 
@@ -200,9 +226,10 @@ class SecretHandoff:
             reader = _SecretReader(self._collect, read_fd, snapshot_path, generation)
             reader.start()
         except BaseException:
-            if reader is not None:
+            if reader is None:
+                os.close(read_fd)
+            elif reader.claim():
                 reader.close()
-            os.close(read_fd)
             os.close(write_fd)
             raise
         return write_fd, reader
@@ -230,8 +257,6 @@ class SecretHandoff:
                     data.extend(chunk)
         except OSError:
             return
-        finally:
-            os.close(read_fd)
         decls = _parse_records(bytes(data))
         if decls is None:
             return
