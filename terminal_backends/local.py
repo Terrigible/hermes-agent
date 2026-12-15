@@ -48,7 +48,7 @@ from terminal_backends.local_pythonpath import (
     _build_hermes_repo_root_aliases, _strip_hermes_owned_pythonpath_and_runtime_markers)
 from terminal_backends.environment_session_env import (
     _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
-from terminal_backends.local_secret_handoff import SecretHandoff, profile_secret_names
+from terminal_backends.local_secret_handoff import SecretHandoff, join_secret_reader, profile_secret_names
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.profile_env import is_global_env, is_process_home, load_env_file
 
@@ -1752,9 +1752,10 @@ class LocalEnvironment(HostEnvShell):
             if command_file is not None and proc.poll() is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(command_file)
-            if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
-                reader.join(timeout=2)
             if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
+                # Only the owner waits for exports. A yielded shell may still be
+                # minutes away from its dump, so the registry joins it on exit.
+                join_secret_reader(proc)
                 proc._hermes_owned_pgid = None
                 release_process_groups([owned_pgid])
 

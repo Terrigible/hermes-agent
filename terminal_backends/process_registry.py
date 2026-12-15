@@ -20,6 +20,7 @@ from pathlib import Path
 
 _IS_WINDOWS = platform.system() == "Windows"
 from terminal_backends.hosted_scope import hosted_scope, producer_fields
+from terminal_backends.local_secret_handoff import join_secret_reader
 from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
 from hermes_cli._subprocess_compat import agent_job_prefix, windows_hide_flags
 from dataclasses import dataclass, field
@@ -1006,6 +1007,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 logger.warning("%s wait failed; leaving process tracked: %s", label, e)
                 return
             logger.warning("%s wait failed; recording known exit status: %s", label, e)
+        join_secret_reader(session.process)
         self._finish_exited(session, exit_code())
 
 
@@ -1432,11 +1434,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         readable bytes non-blocking and flip ``exited``. No-op for env/PTY, exited and
         detached sessions.
 
-        The reader thread (`_reader_loop`) sets `session.exited = True` only in its `finally` block, which
-        runs when `stdout.read()` returns EOF. If the direct `Popen` child has exited but a descendant
-        process (e.g. a daemon spawned by `hermes update` restarting the gateway) is still holding the
-        stdout pipe open, the reader blocks forever and poll() keeps returning "running" indefinitely (issue
-        #17327 — 74 polls over 7 minutes on Feishu).
+        An inherited pipe once kept a finished command "running" for 74 polls over 7 minutes (#17327).
         """
         if session is None or session.exited:
             return
