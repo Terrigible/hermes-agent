@@ -4,6 +4,7 @@ Child exit, result finalization, notice publication and output consumption are s
 Each test forces one interleaving where another caller treated an earlier step as the last one.
 """
 
+import os
 import shlex
 import sys
 import threading
@@ -16,11 +17,48 @@ import pytest
 from gateway import systemd_scope
 from gateway.session_context import scoped_current_session_id
 import terminal_backends.process_registry as module
+from terminal_backends.local_secret_handoff import SecretHandoff
 from terminal_backends.process_registry import ProcessRegistry, ProcessSession
 
 
 def _session(sid: str, **fields) -> ProcessSession:
     return ProcessSession(id=sid, command="cmd", task_id="task", started_at=time.time(), **fields)
+
+
+@pytest.mark.platforms("posix")
+def test_reconciled_exit_publishes_shell_exports_before_the_notice(tmp_path, monkeypatch):
+    registry = ProcessRegistry()
+    handoff = SecretHandoff()
+    release = threading.Event()
+    collect = handoff._collect
+
+    def delayed_collect(*args):
+        release.wait(5)
+        collect(*args)
+
+    monkeypatch.setattr(handoff, "_collect", delayed_collect)
+    writer, reader = handoff.start_reader(str(tmp_path / "snapshot"), "gen")
+    os.write(writer, b'TEST_TOKEN=declare -x TEST_TOKEN="sample"\0\0')
+    os.close(writer)
+    proc = SimpleNamespace(poll=lambda: 0, stdout=None, stderr=None, stdin=None, _hermes_secret_reader=reader)
+    session = _session("proc_orphan", process=proc, notify_on_complete=True)
+    registry._running[session.id] = session
+    notices = []
+    monkeypatch.setattr(registry, "_queue_completion", lambda _: notices.append(handoff.names()))
+    join = reader.join
+
+    def finish_dump(timeout):
+        assert not session.exited
+        release.set()
+        join(timeout)
+
+    monkeypatch.setattr(reader, "join", finish_dump)
+    try:
+        assert registry.poll(session.id)["status"] == "exited"
+        assert notices == [{"TEST_TOKEN"}]
+    finally:
+        release.set()
+        join(5)
 
 
 def test_duplicate_finisher_leaves_completion_to_the_owner(monkeypatch):
