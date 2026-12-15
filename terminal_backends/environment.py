@@ -132,11 +132,13 @@ def _wait_for_drain_or_tick(drain: threading.Thread, interval: float, deadline: 
     if drain.is_alive():
         drain.join(timeout=delay)
         if not drain.is_alive():
-            # EOF often beats waitpid by a few microseconds. Start the backoff
-            # over once, then poll normally if the child closed stdout early.
-            return 0.002
+            # EOF often beats waitpid by a few microseconds. Retry once
+            # before resuming normal polling if stdout was closed early.
+            return 0.0003
     else:
         time.sleep(delay)
+        if interval < 0.002:
+            return 0.002
     return min(interval * 1.5, 0.2) if time.monotonic() >= fast_until else interval
 
 
