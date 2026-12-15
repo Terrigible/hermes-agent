@@ -109,3 +109,16 @@ def test_a_chat_only_parse_matches_the_whole_tree(argv, monkeypatch, capsys):
 def test_runs_that_need_the_whole_tree_never_parse_chat_only(argv, monkeypatch):
     monkeypatch.setattr("sys.argv", ["hermes", *argv])
     assert not main._parses_as_chat_only(argv)
+
+
+def test_speculative_parse_skips_unknown_command_hint_lookup(monkeypatch):
+    """Speculative partial parses discard non-zero SystemExit stderr and re-parse on the full tree;
+    they must not run catalog install-hint lookups only to throw the message away."""
+    from hermes_cli import _parser as parser_mod
+
+    hint_calls: list[tuple[str, str]] = []
+    monkeypatch.setattr(parser_mod, "_plugin_command_install_hint", lambda prog, val: hint_calls.append((prog, val)))
+
+    chat_parser, chat_sub = main._build_cli_parser("chat")
+    assert parser_mod.parse_chat_only(lambda: parse_cli_args(chat_parser, chat_sub, ["-m", "x", "bogus"])) is None
+    assert hint_calls == []

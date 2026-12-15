@@ -12,8 +12,22 @@ import importlib
 import io
 import re
 import sys
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextvars import ContextVar
 from functools import lru_cache
+
+_IN_SPECULATIVE_PARSE: ContextVar[bool] = ContextVar("_in_speculative_parse", default=False)
+
+
+@contextmanager
+def _speculative_parse():
+    """Suppress expensive unknown-command hint lookups while running a speculative partial parse
+    whose non-zero ``SystemExit`` diagnostics are discarded and re-parsed against the full tree."""
+    token = _IN_SPECULATIVE_PARSE.set(True)
+    try:
+        yield
+    finally:
+        _IN_SPECULATIVE_PARSE.reset(token)
 
 # `--profile` / `-p` is consumed by ``main._apply_profile_override`` before argparse runs
 # (it sets ``HERMES_HOME`` and strips itself from ``sys.argv``), so it isn't on the parser.
@@ -368,6 +382,8 @@ class HermesArgumentParser(argparse.ArgumentParser):
 
     def _check_value(self, action, value):
         if isinstance(action, argparse._SubParsersAction) and value not in action.choices:
+            if _IN_SPECULATIVE_PARSE.get():
+                self.exit(2)
             # ``self.prog`` is "hermes" at the top level and "hermes gateway" for a nested group
             # (argparse hands add_parser() the parent's class), so the copy stays correct for both.
             lines = [f"{self.prog}: '{value}' is not a `{self.prog}` command."]
@@ -440,7 +456,7 @@ def parse_one_group(parse):
     """
     out, err = io.StringIO(), io.StringIO()
     try:
-        with redirect_stdout(out), redirect_stderr(err):
+        with redirect_stdout(out), redirect_stderr(err), _speculative_parse():
             args = parse()
     except SystemExit as exc:
         if exc.code not in (0, None):
@@ -465,7 +481,7 @@ def parse_chat_only(parse):
     """
     out, err = io.StringIO(), io.StringIO()
     try:
-        with redirect_stdout(out), redirect_stderr(err):
+        with redirect_stdout(out), redirect_stderr(err), _speculative_parse():
             args = parse()
     except SystemExit:
         return None
@@ -498,7 +514,7 @@ def parse_cli_args(parser, subparsers, argv):
     subparsers.required = True
     speculative_stdout = io.StringIO()
     try:
-        with redirect_stderr(io.StringIO()), redirect_stdout(speculative_stdout):
+        with redirect_stderr(io.StringIO()), redirect_stdout(speculative_stdout), _speculative_parse():
             args = parser.parse_args(argv)
     except SystemExit as exc:
         if exc.code == 0:
