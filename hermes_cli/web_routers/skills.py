@@ -13,6 +13,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException
 from starlette.concurrency import run_in_threadpool
 
+from agent.deadline import DeadlineExpired
 from hermes_cli.web_read_coalescing import coalesced_read
 
 from hermes_cli.web_deps import late
@@ -59,7 +60,10 @@ def _resolve_hub_skill(ident: str, profile: Optional[str]):
 
     with _config_profile_scope(profile):
         sources = create_source_router()
-        return _resolve_source_meta_and_bundle(ident, sources)
+        try:
+            return _resolve_source_meta_and_bundle(ident, sources)
+        except DeadlineExpired as exc:
+            raise HTTPException(status_code=504, detail="Skills Hub lookup timed out. Please retry.") from exc
 
 
 # Sources subsumed by an available hermes-index (progressive per-source fan-out

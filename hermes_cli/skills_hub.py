@@ -16,6 +16,7 @@ from rich.markup import render
 from rich.panel import Panel
 from rich.table import Table
 
+from agent.deadline import DeadlineExpired, run_bounded_sync
 # tools.skills_hub / tools.skills_guard are imported inside functions (cycles + startup cost).
 from hermes_constants import display_hermes_home
 
@@ -79,12 +80,20 @@ def _table(*columns, **table_kw) -> Table:
     return table
 
 
-def _try(fn, *args):
-    """`fn(*args)`, or None when it raises (adapter probes are best-effort)."""
+def _probe_adapter(fn, identifier: str):
+    """An adapter can fail independently, but deadline expiry stops the whole lookup."""
+    # health: allow PLC0415 -- keep the HTTP stack out of local skills listing
+    from tools import skills_hub_http
+    skills_hub_http.lookup_timeout()
     try:
-        return fn(*args)
+        result = fn(identifier)
+    except DeadlineExpired:
+        raise
     except Exception:
-        return None
+        logging.getLogger(__name__).debug("Skills Hub adapter probe failed", exc_info=True)
+        result = None
+    skills_hub_http.lookup_timeout()
+    return result
 
 
 def _sources():
@@ -252,9 +261,11 @@ def _resolve_short_name(name: str, sources, console: Console, attempt: Optional[
     record) gets ``failure_class`` ``ambiguous`` / ``not_found`` when it returns ""."""
     attempt = attempt if attempt is not None else {}
     from tools.skills_hub_search import unified_search
+    from tools import skills_hub_http
     c = console or _console
     c.print(f"[dim]Resolving '{name}'...[/]")
     results = unified_search(name, sources, source_filter="all", limit=20)
+    skills_hub_http.lookup_timeout()
     exact = _exact_name_hits(results, name)
 
     if len(exact) == 1:
@@ -288,17 +299,35 @@ def _resolve_short_name(name: str, sources, console: Console, attempt: Optional[
 
 
 def _resolve_source_meta_and_bundle(identifier: str, sources):
+    """Bound the read-only work. A late result must never reach quarantine or installation."""
+    # health: allow PLC0415 -- local skills listing must not load the HTTP stack
+    from tools import skills_hub_http
+
+    def fetch():
+        # The worker owns its client so expiry cannot close an in-flight request.
+        with skills_hub_http.skills_hub_http_session():
+            return _probe_sources(identifier, sources)
+
+    with skills_hub_http.hub_lookup_budget():
+        remaining = skills_hub_http.lookup_timeout()
+        result = run_bounded_sync(fetch, remaining, label="Skills Hub lookup")
+        if result.timed_out:
+            raise DeadlineExpired(result.label, skills_hub_http.HUB_LOOKUP_TIMEOUT)
+        return result.value
+
+
+def _probe_sources(identifier: str, sources):
     """(meta, bundle, source) from ONE adapter — mixing skills.sh metadata with a ClawHub zip of
     a same-named skill once showed the wrong SKILL.md. Falls back to the first meta-only hit.
     """
     first_meta = None
     first_meta_source = None
     for src in sources:
-        meta = _try(src.inspect, identifier)
-        bundle = _try(src.fetch, identifier)
+        meta = _probe_adapter(src.inspect, identifier)
+        bundle = _probe_adapter(src.fetch, identifier)
         if bundle:
             if meta is None:
-                meta = _try(src.inspect, identifier)
+                meta = _probe_adapter(src.inspect, identifier)
             return meta, bundle, src
         if first_meta is None and meta:
             first_meta, first_meta_source = meta, src
@@ -310,14 +339,28 @@ def _full_identifier(identifier: str, sources, c, attempt: Optional[dict] = None
     return identifier if "/" in identifier else _resolve_short_name(identifier, sources, c, attempt)
 
 
-def _resolve_identifier(identifier: str, sources, c) -> tuple:
+def _resolve_identifier(identifier: str, sources, c, attempt: Optional[dict] = None) -> tuple:
     """Short-name resolution + (meta, bundle, source). identifier == "" means unresolved."""
-    from tools.skills_hub_http import skills_hub_http_session
-    with skills_hub_http_session():
-        identifier = _full_identifier(identifier, sources, c)
-        if not identifier:
-            return "", None, None, None
-        return (identifier, *_resolve_source_meta_and_bundle(identifier, sources))
+    from tools.skills_hub_http import hub_lookup_budget
+    try:
+        with hub_lookup_budget():
+            identifier = _full_identifier(identifier, sources, c, attempt)
+            if not identifier:
+                # A registry refusing a name search is distinct from an unknown skill.
+                if attempt is not None:
+                    if _hub_rate_limited(sources):
+                        attempt["failure_class"] = "rate_limited"
+                    elif _hub_rejected_credentials(sources):
+                        attempt["failure_class"] = "auth_rejected"
+                return "", None, None, None
+            if attempt is not None:
+                c.print(f"\n[bold]Fetching:[/] {identifier}")
+            return (identifier, *_resolve_source_meta_and_bundle(identifier, sources))
+    except DeadlineExpired as exc:
+        _print_error(c, f"Skills Hub lookup timed out after {exc.timeout_s:g} seconds. Please retry.")
+        if attempt is not None:
+            attempt["failure_class"] = "network"
+        return "", None, None, None
 
 
 def _is_valid_installed_skill_name(name: str) -> bool:
@@ -986,17 +1029,9 @@ def _install_skill(identifier: str, category: str, force: bool, c: Console, skip
         return None, "failed", False
     # One pooled guarded client for the whole resolve + fetch fan-out (tree, SKILL.md, N support files).
     with skills_hub_http_session():
-        identifier = _full_identifier(identifier, sources, c, attempt)
-        if not identifier:
-            # Search fans out to every adapter and swallows their errors: a name that resolved to
-            # nothing while GitHub was refusing us is the refusal, not a missing skill.
-            if _hub_rate_limited(sources):
-                attempt["failure_class"] = "rate_limited"
-            elif _hub_rejected_credentials(sources):
-                attempt["failure_class"] = "auth_rejected"
-            return None, "failed", False
-        c.print(f"\n[bold]Fetching:[/] {_display_value(identifier)}", emoji=False)
-        meta, bundle, _matched_source = _resolve_source_meta_and_bundle(identifier, sources)
+        identifier, meta, bundle, _matched_source = _resolve_identifier(identifier, sources, c, attempt)
+    if not identifier:
+        return None, "failed", False
     if _matched_source is not None:
         attempt["registry"] = _matched_source.source_id() or "other"
     elif attempt.get("registry") == "unresolved":

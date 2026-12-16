@@ -718,6 +718,18 @@ all refuse to change it, in every kind of session; your own edits still work. Se
 
 Browse, search, install, and manage skills from online registries, `skills.sh`, direct well-known skill endpoints, and official optional skills.
 
+Profiles under the same Hermes root share the public catalog in the default profile's `skills/.hub/index-cache/hermes-index.json`. Installed skills, custom taps, and results fetched directly from registries stay separate for each profile. Cloning or exporting a profile skips the entire `skills/.hub/index-cache/` directory, including private tap caches.
+
+The first search or browse that needs the catalog after six hours refreshes it. Other searches wait up to 15 seconds for that refresh. If it succeeds in time, they use the updated catalog. If it takes longer, each search uses the newest valid copy available to its profile. A search with no usable copy can wait up to 30 seconds in total.
+
+The 30-second search timeout includes waiting for the catalog, downloading it and searching registries. Independent sources such as official optional skills are searched in parallel. If time runs out, Hermes returns the results that are ready.
+
+Install and inspect have a single 30-second limit for resolving a short name, waiting for the catalog, retrieving metadata and downloading the skill files. If the lookup times out, you can retry safely. Hermes discards late results before installation. Waiting for another install in the same profile, scanning files, confirming and writing the installation are outside this limit.
+
+If the refresh fails, Hermes falls back to the newest valid copy and waits one minute before retrying. Hermes skips malformed entries and rejects an empty catalog or one with fewer than half its advertised entries usable.
+
+If Hermes can't write the shared file, it caches the download in the requesting profile. After a successful shared refresh, Hermes removes duplicate catalogs from all live profiles under the same root, including running profiles. A profile that reads a fresh shared catalog also removes its own old copy.
+
 Unfiltered searches (CLI, TUI, and the dashboard) are answered from a cached centralized index that covers the external registries. That index is rebuilt periodically, so when it has no match for your query Hermes also asks `skills.sh`, ClawHub, LobeHub and well-known endpoints directly — a skill published minutes ago still shows up. That extra pass gets at most 8 seconds of the search budget, so a slow registry cannot turn a miss into a long wait. Custom GitHub taps are not part of that fallback (search them with `--source github`, or via the index once it catches up), and provider filters such as `--source nvidia` do not trigger it (those registries carry no provider data).
 
 ### Common commands
