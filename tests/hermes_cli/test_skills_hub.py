@@ -1,6 +1,8 @@
 from argparse import Namespace
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 from hypothesis import example, given, strategies as st
@@ -9,7 +11,9 @@ from rich.markup import render
 from rich.panel import Panel
 
 from cli import ChatConsole
+from hermes_cli import skills_hub as cli_hub
 from hermes_cli.skills_hub import do_install, do_list, do_update
+from tools import skills_hub, skills_hub_http
 
 
 class _DummyLockFile:
@@ -396,6 +400,7 @@ def test_inspect_reuses_one_ssrf_safe_client_for_metadata_and_bundle(monkeypatch
 
     clients = []
     client_kwargs = []
+    catalog = {"skills": [{"name": "example", "identifier": "example/id"}]}
 
     class Response:
         status_code = 200
@@ -404,7 +409,7 @@ def test_inspect_reuses_one_ssrf_safe_client_for_metadata_and_bundle(monkeypatch
         headers = {}
 
         def json(self):
-            return {"skills": []}
+            return catalog
 
     class Client:
         def __enter__(self):
@@ -423,7 +428,7 @@ def test_inspect_reuses_one_ssrf_safe_client_for_metadata_and_bundle(monkeypatch
         def inspect(self, _identifier):
             hub_http._guarded_http_get("https://example.com/metadata")
             # The Hermes-index fetch must ride the same pool (no cache → real GET).
-            assert search._load_hermes_index() == {"skills": []}
+            assert search._load_hermes_index() == catalog
             return SkillMeta("example", "metadata", "test", "example/id", "community")
 
         def fetch(self, _identifier):
@@ -955,6 +960,69 @@ def _meta(name, identifier, source="clawhub"):
 
     return SkillMeta(name=name, description="", source=source, identifier=identifier,
                      trust_level="community")
+
+
+@pytest.mark.parametrize("install", [False, True])
+def test_slow_hub_lookup_times_out_before_install_or_preview(hub_env, monkeypatch, install):
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    source = Mock()
+    source.source_id.return_value = "github"
+
+    def stalled_fetch(identifier):
+        started.set()
+        try:
+            assert release.wait(10)
+            return Mock(name="late-bundle")
+        finally:
+            finished.set()
+
+    source.fetch.side_effect = stalled_fetch
+    monkeypatch.setattr(cli_hub, "_sources", lambda: [source])
+    monkeypatch.setattr(skills_hub_http, "HUB_LOOKUP_TIMEOUT", 1.0)
+    quarantine = Mock()
+    monkeypatch.setattr("tools.skills_hub_install.quarantine_bundle", quarantine)
+    console, sink = _sink_console()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        lookup = pool.submit(do_install if install else cli_hub.do_inspect, "example/id", console=console)
+        try:
+            assert started.wait(4)
+            assert lookup.result(timeout=3) is (False if install else None)
+            assert "timed out" in sink.getvalue().lower()
+        finally:
+            release.set()
+    assert finished.wait(3)
+    quarantine.assert_not_called()
+    assert skills_hub.HubLockFile().list_installed() == []
+
+
+def test_short_name_resolution_spends_the_fetch_budget(monkeypatch, fake_clock):
+    fake_clock.install(skills_hub_http)
+    source = Mock()
+    source.source_id.return_value = "github"
+    monkeypatch.setattr(cli_hub, "_sources", lambda: [source])
+
+    def slow_search(*args, **kwargs):
+        fake_clock.advance(31)
+        return [_meta("example", "org/example")]
+
+    monkeypatch.setattr("tools.skills_hub_search.unified_search", slow_search)
+    console, sink = _sink_console()
+    cli_hub.do_inspect("example", console=console)
+    assert "timed out" in sink.getvalue().lower()
+    source.inspect.assert_not_called()
+    source.fetch.assert_not_called()
+
+
+def test_late_metadata_stops_the_lookup_without_another_fetch(monkeypatch, fake_clock):
+    fake_clock.install(skills_hub_http)
+    source, fallback = Mock(), Mock()
+    source.source_id.return_value = "github"
+    fallback.source_id.return_value = "official"
+    source.inspect.side_effect = lambda _: fake_clock.advance(31)
+    monkeypatch.setattr(cli_hub, "_sources", lambda: [source, fallback])
+    assert cli_hub.inspect_skill("example/id") is None
+    source.fetch.assert_not_called()
+    fallback.inspect.assert_not_called()
 
 
 def _sink_console():
