@@ -419,6 +419,40 @@ def build_top_level_parser():
     return parser, subparsers, _build_chat_parser(subparsers)
 
 
+def index_suffices(argv: list[str], commands: frozenset[str]) -> bool:
+    # Bare help reads only the root. A leading word outside the built-ins can only
+    # select a plugin or produce a spelling hint. Keep plugin and multi-name
+    # builders intact, since their first registration need not be their last.
+    return argv in (["-h"], ["--help"]) or bool(
+        argv and not argv[0].startswith("-") and argv[0] != "chat" and argv[0] not in commands
+    )
+
+
+class CommandRegistered(BaseException):
+    """Stop a single-command builder once argparse has its top-level help and choice.
+
+    Inherits from ``BaseException`` (like ``GeneratorExit``) so builders that wrap optional
+    registration in ``except Exception`` cannot accidentally swallow the short-circuit.
+    """
+
+
+class CommandIndex:
+    """Register the real command row without constructing the arguments below it."""
+
+    def __init__(self, subparsers):
+        self.subparsers = subparsers
+
+    def add_parser(self, *args, **kwargs):
+        self.subparsers.add_parser(*args, **kwargs)
+        raise CommandRegistered
+
+    def attach(self, builder, parser):
+        try:
+            builder(self, parser)
+        except CommandRegistered:
+            return
+
+
 def attach_from(module: str, builder: str, subparsers, **handlers):
     """Run ``module.builder(subparsers, **handlers)``, importing *module* only when its group is built."""
     return getattr(importlib.import_module(module), builder)(subparsers, **handlers)

@@ -122,3 +122,42 @@ def test_speculative_parse_skips_unknown_command_hint_lookup(monkeypatch):
     chat_parser, chat_sub = main._build_cli_parser("chat")
     assert parser_mod.parse_chat_only(lambda: parse_cli_args(chat_parser, chat_sub, ["-m", "x", "bogus"])) is None
     assert hint_calls == []
+
+
+@pytest.mark.parametrize("token", ["--help", "nonexistent-cmd"])
+def test_top_level_diagnostics_need_only_command_registrations(token, monkeypatch, capsys):
+    """Help and spelling hints must survive a broken nested command builder."""
+    import sys
+
+    monkeypatch.setattr(sys, "argv", ["hermes", token])
+    monkeypatch.setattr(main, "_register_plugin_cli_commands", lambda sp: None)
+    parser, subparsers = main._build_cli_parser()
+    with pytest.raises(SystemExit) as expected:
+        parse_cli_args(parser, subparsers, [token])
+    output = capsys.readouterr()
+
+    from hermes_cli._parser import HermesArgumentParser
+
+    original = HermesArgumentParser.add_subparsers
+
+    def guarded(self, **kwargs):
+        if self.prog == "hermes config":
+            pytest.fail("top-level diagnostics built config's nested arguments")
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(HermesArgumentParser, "add_subparsers", guarded)
+    with pytest.raises(SystemExit) as actual:
+        main._parse_cli_argv()
+    assert actual.value.code == expected.value.code
+    assert capsys.readouterr() == output
+
+
+def test_command_index_registers_exact_same_choices_and_help_rows_as_full_tree(monkeypatch):
+    """Index-only construction must register every top-level choice and help row the full tree does."""
+    monkeypatch.setattr(main, "_register_plugin_cli_commands", lambda sp: None)
+    _, full_sub = main._build_cli_parser()
+    _, index_sub = main._build_cli_parser(index_only=True)
+    assert set(index_sub.choices) == set(full_sub.choices)
+    full_rows = [(a.dest, a.help) for a in full_sub._choices_actions]
+    index_rows = [(a.dest, a.help) for a in index_sub._choices_actions]
+    assert index_rows == full_rows

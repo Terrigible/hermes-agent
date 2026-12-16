@@ -272,8 +272,8 @@ from hermes_cli.main_ignored_config import run_command
 from hermes_cli.main_resume_args import apply_in_dir as _apply_in_dir
 
 from hermes_cli._parser import (
-    attach_from, lazy_handler as _lazy, lone_group_command, parse_chat_only, parse_cli_args, parse_one_group,
-)
+    CommandIndex, attach_from, index_suffices, lazy_handler as _lazy, lone_group_command,
+    parse_chat_only, parse_cli_args, parse_one_group)
 
 
 def _require_tty(command_name: str) -> None:
@@ -3053,25 +3053,23 @@ def _parses_as_chat_only(argv: list[str]) -> bool:
     return not _plugin_cli_discovery_needed() and not any(token in _GROUP_COMMAND_NAMES for token in argv)
 
 
-def _build_cli_parser(command: str | None = None):
-    """Build the ``hermes`` argparse tree -> ``(parser, subparsers)``.
-
-    With *command*, only the group that registers it: building every group costs ~0.15 s a run,
-    mostly the imports their handlers' modules pull in (:func:`hermes_cli._parser.lone_group_command`).
-    """
+def _build_cli_parser(command: str | None = None, *, index_only: bool = False):
+    """Build the ``hermes`` argparse tree -> ``(parser, subparsers)`` (single group for *command*,
+    command index only for *index_only*, else the full tree; :func:`hermes_cli._parser.lone_group_command`)."""
     from hermes_cli._parser import build_top_level_parser
-
     parser, subparsers, chat_parser = build_top_level_parser()
     chat_parser.set_defaults(func=cmd_chat)
+    index = CommandIndex(subparsers) if index_only else None
     for names, attach in _CLI_GROUPS:
-        if command is None or command in names:
+        if index is not None and len(names) == 1:
+            index.attach(attach, parser)
+        elif command is None or command in names:
             attach(subparsers, parser)
     return parser, subparsers
 
 
 def _parse_cli_argv():
-    """Parse ``sys.argv`` -> ``(parser, args)`` against the smallest tree that parses it as the whole
-    tree would: one group for ``hermes <command>``, chat alone for a chat run; the whole tree else."""
+    """Parse ``sys.argv`` -> ``(parser, args)`` against the smallest tree matching the whole tree."""
     argv = _coalesce_session_name_args(sys.argv[1:])
     command = lone_group_command(sys.argv[1:], _LONE_GROUP_COMMANDS)
     if command is not None:
@@ -3080,7 +3078,7 @@ def _parse_cli_argv():
         command, partial = "chat", parse_chat_only  # no group registers "chat": the tree holds chat alone
     else:
         partial = None
-    parser, subparsers = _build_cli_parser(command)
+    parser, subparsers = _build_cli_parser(command, index_only=index_suffices(argv, _GROUP_COMMAND_NAMES))
     args = None if partial is None else partial(lambda: parse_cli_args(parser, subparsers, argv))
     if args is None:
         if partial is not None:
