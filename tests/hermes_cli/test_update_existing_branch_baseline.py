@@ -40,11 +40,12 @@ def prepare(root, *, is_fork=False):
     )
 
 
-def pull(plan, **kwargs):
+def pull(plan):
     return update_cmd._pull_updates(
         ["git"], "main", plan.auto_stash_ref, prompt_for_restore=False,
         gw_input_fn=None, discard_local_changes=False, keep_stash=False,
-        pre_sync_sha=plan.pre_sync_sha, rollback_branch=plan.rollback_branch, **kwargs,
+        pre_sync_sha=plan.pre_sync_sha, rollback_branch=plan.rollback_branch,
+        upstream_check=plan.upstream_check,
     )
 
 
@@ -175,7 +176,7 @@ def test_fork_sync_after_stale_branch_repair(checkout, monkeypatch, upstream_res
     upstream_tip = git(root, "rev-parse", "HEAD")
     git(root, "checkout", "-q", "--detach", upstream_tip)
     git(root, "branch", "-f", "main", old)
-    plan = prepare(root)
+    plan = prepare(root, is_fork=True)
 
     def sync(*args, **kwargs):
         assert git(root, "rev-parse", "HEAD") == tip
@@ -190,10 +191,10 @@ def test_fork_sync_after_stale_branch_repair(checkout, monkeypatch, upstream_res
     monkeypatch.setattr(update_cmd._m(), "_sync_with_upstream_if_needed", sync)
     if upstream_result in {"wrong-branch", "reverted"}:
         with pytest.raises(SystemExit) as exc:
-            pull(plan, sync_upstream=True)
+            pull(plan)
         assert exc.value.code == 1
     else:
-        request = complete(plan, pull(plan, sync_upstream=True), monkeypatch)
+        request = complete(plan, pull(plan), monkeypatch)
         assert request["expected_sha"] == (upstream_tip if upstream_result == "original" else tip)
         assert git(root, "rev-parse", "main") == (upstream_tip if upstream_result == "original" else tip)
         assert git(root, "rev-parse", "--abbrev-ref", "HEAD") == "main"
@@ -217,7 +218,7 @@ def test_early_fork_sync_without_push_still_completes(checkout, monkeypatch):
     assert plan.upstream_checked
     assert git(root, "rev-parse", "HEAD") == upstream_tip
     assert git(root, "rev-parse", "origin/main") == tip
-    request = complete(plan, pull(plan, sync_upstream=True), monkeypatch)
+    request = complete(plan, pull(plan), monkeypatch)
     assert request["expected_sha"] == upstream_tip
 
 
@@ -271,7 +272,7 @@ def test_fork_sync_round_trip_is_not_misclassified_as_noop(tmp_path, monkeypatch
         return True
 
     monkeypatch.setattr(update_cmd._m(), "_sync_with_upstream_if_needed", sync_upstream)
-    pull(plan, sync_upstream=True)
+    pull(plan)
 
     assert git(root, "rev-parse", "HEAD") == upstream_tip
     assert git(root, "rev-parse", "main") == upstream_tip
