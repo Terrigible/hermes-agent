@@ -156,7 +156,8 @@ def test_a_second_move_is_gated_from_the_head_the_first_one_reached(repo, tmp_pa
     with repair_blocked(repo, monkeypatch) if second_move == "torn" else contextlib.nullcontext():
         update_cmd._pull_updates(
             ["git"], "main", None, prompt_for_restore=False, gw_input_fn=None, discard_local_changes=False,
-            keep_stash=False, sync_upstream=True, assume_yes=True, _windows_gateway_resume=token)
+            keep_stash=False, _windows_gateway_resume=token,
+            upstream_check=update_cmd._check_upstream(["git"], repo, assume_yes=True, input_fn=None))
     head = git(repo, "rev-parse", "HEAD")
     if second_move == "torn":
         assert head == o and (repo / "a.py").read_text() == "A=2\n", "fixture: not torn"
