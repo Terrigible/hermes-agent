@@ -11,6 +11,7 @@ import shlex
 from contextlib import nullcontext, suppress
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, UTC
 from pathlib import Path
 from typing import NoReturn, Optional
@@ -746,19 +747,18 @@ def _check_upstream_target_compat(git_cmd, cwd: Path, target: str) -> None:
         raise UpstreamTargetBroken(target, label, config_err, stop_class=STATE_COMPAT_UNVERIFIED_STOP)
 
 
-def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: bool = False, input_fn=None,
-                                  checkout_move=None) -> bool:
-    """Offer to add ``upstream``, compare origin/main vs upstream/main, ff-pull when strictly behind, then push origin.
+@dataclass(frozen=True)
+class _UpstreamCheck:
+    """A skipped or failed comparison is final for this run. Only a fast-forward has a target."""
 
-    Returns True only when origin/main was actually verified against upstream/main; False when the check never
-    happened, so the caller never reports "up to date" on an origin-only compare. Fetches only upstream/main:
-    a bare fetch drags in thousands of auto-generated branches. ``UpstreamTargetBroken`` when the
-    upstream commit fails the startup syntax check: nothing moved, the caller rolls the update back.
+    checked: bool
+    target: str | None = None
 
-    ``checkout_move(target)`` is the caller's context for the one tree write (the merge): the
-    paused gateways' tree gate is bound to *target* before git writes a file.
 
-    See #97052.
+def _check_upstream(git_cmd: list[str], cwd: Path, *, assume_yes: bool, input_fn) -> _UpstreamCheck:
+    """Compare the fork with upstream before any checkout move can pause POSIX gateways.
+
+    Fetch only upstream/main. A bare fetch drags in thousands of auto-generated branches (#97052).
     """
     from hermes_cli.update_cmd import _count_commits_between, _has_upstream_remote, _no_prompt_git_kwargs, _should_skip_upstream_prompt
     from hermes_cli.update_cmd_check import tracking_refspec
@@ -766,13 +766,13 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: 
     if not _has_upstream_remote(git_cmd, cwd) and (
         _should_skip_upstream_prompt() or not _offer_upstream_remote(git_cmd, cwd, assume_yes=assume_yes, input_fn=input_fn)
     ):
-        return False
+        return _UpstreamCheck(checked=False)
     print("\n→ Fetching upstream...")
     try:
         run_git(git_cmd, ["fetch", "upstream", tracking_refspec("upstream", "main"), "--quiet"], cwd=cwd, capture_output=True, check=True, **_no_prompt_git_kwargs())
     except subprocess.CalledProcessError:
         print("  ✗ Failed to fetch upstream. Skipping upstream sync.")
-        return False
+        return _UpstreamCheck(checked=False)
     # One commit for the whole sync (m2): the short `upstream/main` also names a local branch of
     # that name, so the count and the merge could each see a different commit.
     upstream = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/upstream/main^{commit}"], cwd)
@@ -780,18 +780,36 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: 
     upstream_ahead = _count_commits_between(git_cmd, cwd, "refs/remotes/origin/main", upstream) if upstream else -1
     if origin_ahead < 0 or upstream_ahead < 0:
         print("  ✗ Could not compare branches. Skipping upstream sync.")
-        return False
+        return _UpstreamCheck(checked=False)
     if origin_ahead > 0:
         print(
             f"\nℹ Your fork has {origin_ahead} commit(s) not on upstream.\n"
             "  Skipping upstream sync to preserve your changes.\n"
             "  If you want to merge upstream changes, run:\n    git pull upstream main"
         )
-        return True
+        return _UpstreamCheck(checked=True)
     if upstream_ahead == 0:
         print("  ✓ Fork is up to date with upstream")
-        return True
-    print(f"\n→ Fork is {upstream_ahead} commit(s) behind upstream\n→ Pulling from upstream...")
+        return _UpstreamCheck(checked=True)
+    print(f"\n→ Fork is {upstream_ahead} commit(s) behind upstream")
+    return _UpstreamCheck(checked=True, target=upstream)
+
+
+def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: bool = False, input_fn=None,
+                                  checkout_move=None, check: _UpstreamCheck | None = None) -> bool:
+    """Apply the counted commit inside the protected checkout transaction.
+
+    Historical updaters call this frozen entry point without a precomputed comparison.
+    """
+    from hermes_cli.update_cmd import _no_prompt_git_kwargs
+    from hermes_cli.update_custody import run_git
+
+    if check is None:
+        check = _check_upstream(git_cmd, cwd, assume_yes=assume_yes, input_fn=input_fn)
+    upstream = check.target
+    if upstream is None:
+        return check.checked
+    print("→ Pulling from upstream...")
     # A tree move like the pull itself: the marker and the owed tail are armed before git writes,
     # and the just-fetched ref is merged (a second `git pull` fetch could move past the marker's target).
     from hermes_cli import update_cmd_commit as _commit
