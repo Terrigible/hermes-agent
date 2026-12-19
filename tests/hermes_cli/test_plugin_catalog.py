@@ -601,6 +601,29 @@ def test_text_catalog_uses_current_live_pins_without_reading_tree(command, tmp_p
     assert json.loads(capsys.readouterr().out)["results"][0]["title"] == "From checkout"
 
 
+def test_full_loads_resolve_version_defaults_before_merging_and_returning(tmp_path, monkeypatch):
+    from hermes_cli import plugins_manifest, version_info
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tree)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 0)
+    monkeypatch.setattr(version_info, "prefetch_version_info", lambda: None)
+    running = "2.0.0"
+    monkeypatch.setattr(plugins_manifest, "running_hermes_version", lambda: running)
+    shipped = _entry("shipped", tier="official", default=">=2")
+    (tree / "shipped.yaml").write_text(yaml.safe_dump(shipped))
+    _fresh_cache(tmp_path, monkeypatch, {
+        "generated_at": "2026-09-22T10:00:00Z",
+        "entries": [_entry("shipped", tier="official"), _entry("live", tier="verified", default=">=2")],
+    })
+
+    assert [e.default for e in pc.load_catalog_live()] == [True, True]
+    assert [e.default for e in pc.load_catalog_live(include_curated=False)] == [False, True]
+    running = "1.0.0"
+    assert [e.default for e in pc.load_catalog_live()] == [False, False]
+
+
 def test_get_catalog_entry_skips_unrelated_yaml_files(tmp_path, monkeypatch):
     """Single-entry lookup parses only <name>.yaml on a direct hit, skips non-matching files on a
     miss, and still finds entries whose filename differs from their declared name or uses escapes."""

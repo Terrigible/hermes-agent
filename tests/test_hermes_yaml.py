@@ -214,3 +214,19 @@ def test_text_load_keeps_spelling_and_reads_what_only_the_pure_parser_accepts():
     assert yaml.text_load("version: 1.10\nport: 0x10\nflag: yes\n") == {"version": "1.10", "port": "0x10", "flag": "yes"}
     # libyaml rejects this flow mapping; the pure parser defines what parses, as for safe_load.
     assert yaml.text_load("[{url: http://h}]") == [{"url": "http://h"}]
+
+
+def test_small_document_loader_matches_safe_load_across_independent_files():
+    """Catalog files share a schema, never anchors, construction state or failed parses."""
+    for document in (
+        "flags: [y, n, on, off, 'yes', 'no']\nversions: [012, 1:20, '1.10']",
+        "defaults: &defaults {enabled: true}\nlocal: {<<: *defaults, enabled: false}",
+        "[{url: http://h}]",  # libyaml rejects this, the pure parser accepts it
+        "description: >-\n  café\n  🦀\n",
+        "",
+    ):
+        assert yaml.safe_load_small_document(document) == yaml.safe_load(document)
+    for invalid in ("key: 1\nkey: 2", "local: *defaults", "---\na\n---\nb", "!!python/tuple [1]"):
+        with pytest.raises(yaml.YAMLError):
+            yaml.safe_load_small_document(invalid)
+    assert yaml.safe_load_small_document("key: value") == {"key": "value"}

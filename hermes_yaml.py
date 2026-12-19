@@ -8,7 +8,7 @@ from contextlib import suppress
 from io import StringIO
 from typing import Any, IO, overload
 
-from ruamel.yaml import YAML
+from ruamel.yaml import YAML, __with_libyaml__
 from ruamel.yaml.emitter import RoundTripEmitter
 from ruamel.yaml.error import YAMLError
 from ruamel.yaml.events import MappingEndEvent
@@ -45,6 +45,14 @@ _LOADER_GRAPH_ATTRS = (
 _YAML_LOADER_ATTRS = ("_scanner", "_stream", "_reader", "_parser", "_composer", "_constructor", "_resolver")
 
 
+def _unlink_loader(loader: Any) -> None:
+    for attr in _LOADER_GRAPH_ATTRS:
+        try:
+            delattr(loader, attr)
+        except AttributeError:  # The C and pure loaders expose different subsets.
+            continue
+
+
 def _release_loader(yaml: YAML) -> None:
     """Unlink the loader graph ``YAML.load`` leaves behind so refcounting frees it with the call.
 
@@ -58,9 +66,7 @@ def _release_loader(yaml: YAML) -> None:
     """
     loader = getattr(yaml, "_scanner", None)
     if loader is not None:
-        for attr in _LOADER_GRAPH_ATTRS:
-            with suppress(AttributeError):  # slots class without that attribute
-                delattr(loader, attr)
+        _unlink_loader(loader)
     for attr in _YAML_LOADER_ATTRS:
         with suppress(AttributeError):
             delattr(yaml, attr)
@@ -97,6 +103,42 @@ def safe_load(stream: str | bytes | IO[str] | IO[bytes]) -> Any:
     document = stream if isinstance(stream, (str, bytes)) else stream.read()
     try:
         return _load(document, pure=False)
+    except YAMLError:
+        return _load(document, pure=True)
+
+
+if __with_libyaml__:
+    from ruamel.yaml import CSafeLoader
+    from ruamel.yaml.nodes import ScalarNode
+
+    class _Yaml11SafeLoader(CSafeLoader):
+        # CSafeLoader defaults to 1.2. Both scalar resolution (yes/no) and construction
+        # (octal integers) must use the same 1.1 schema as YAML(typ="safe").
+        processing_version = (1, 1)
+        yaml_implicit_resolvers = _Yaml11Resolver().versioned_resolver
+
+        def construct_object(self, node: Any, deep: bool = False) -> Any:
+            # The resolver has already decoded ordinary strings, including escapes and
+            # folded text. Only this immutable scalar needs no constructor or alias table.
+            if node.ctag is self.DEFAULT_SCALAR_TAG and isinstance(node, ScalarNode):
+                return node.value
+            return super().construct_object(node, deep=deep)
+
+
+def safe_load_small_document(document: str) -> Any:
+    """Like safe_load for thousands of independent catalog files. YAML.load builds a new
+    loader class per call and looks up the schema on every scalar. Share only the class
+    and its 1.1 rules, never a parser, constructor or anchors across documents."""
+    if not __with_libyaml__:
+        return safe_load(document)
+    try:
+        loader = _Yaml11SafeLoader(document)
+        loader.allow_duplicate_keys = False
+        try:
+            return loader.get_single_data()
+        finally:
+            loader.dispose()
+            _unlink_loader(loader)
     except YAMLError:
         return _load(document, pure=True)
 
