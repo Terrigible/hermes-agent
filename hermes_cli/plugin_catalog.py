@@ -35,6 +35,7 @@ from typing import Any, Dict, List, Optional
 import hermes_yaml as yaml
 from datetime import UTC
 from hermes_cli._startup_fast import project_root_str
+from utils.files import atomic_write_text, file_signature
 
 logger = logging.getLogger(__name__)
 
@@ -520,7 +521,9 @@ def invalidate_live_cache_for_home(home: Path) -> None:
     cache is absent (first run, other profiles that never opened the plugins hub).
     """
     try:
-        (Path(home) / "cache" / "plugin-catalog.json").unlink(missing_ok=True)
+        cache = Path(home) / "cache" / "plugin-catalog.json"
+        cache.unlink(missing_ok=True)
+        cache.with_suffix(".verified").unlink(missing_ok=True)
     except Exception as exc:
         logger.debug("Plugin catalog: could not drop the live cache under %s: %s", home, exc)
 
@@ -548,7 +551,7 @@ def _stale_live_cache(cache: Path) -> Optional[dict[str, Any]]:
         data = json.loads(cache.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
             return None
-        if time.time() - cache.stat().st_mtime > LIVE_CATALOG_MAX_STALE_SECONDS:
+        if not _cache_is_fresh(cache, cache.stat(), LIVE_CATALOG_MAX_STALE_SECONDS):
             data = {**data, "entries": []}
         return data
     except Exception:
@@ -641,6 +644,34 @@ def _read_capped(resp: Any, deadline: float, budget_seconds: float = _DOWNLOAD_D
     return bytes(body)
 
 
+def _cache_is_fresh(cache: Path, st: os.stat_result, max_age: float) -> bool:
+    """A revalidation extends the lifetime of only the exact file that was checked."""
+    now = time.time()
+    if now - st.st_mtime < max_age:
+        return True
+    expected = str(file_signature(st)).encode("ascii")
+    try:
+        with cache.with_suffix(".verified").open("rb") as marker:
+            return (now - os.fstat(marker.fileno()).st_mtime < max_age
+                    and marker.read(len(expected) + 1) == expected)
+    except OSError:
+        return False
+
+
+def _revalidate_catalog(cache: Path, content: str) -> bool:
+    # Replacing identical bytes invalidates the default-plugin installer's settled signature.
+    # Bind the verification time to the open file even if another process replaces the path.
+    try:
+        with cache.open("rb") as current:
+            st = os.fstat(current.fileno())
+            if st.st_size != len(content) or current.read() != content.encode("ascii"):
+                return False
+        atomic_write_text(cache.with_suffix(".verified"), str(file_signature(st)))
+        return True
+    except OSError:
+        return False
+
+
 def fetch_live_catalog(*, force: bool = False) -> Optional[dict[str, Any]]:
     """The published ``plugin-catalog.json`` (``{"entries": [...], "removed": [...]}``), cached under
     ``HERMES_HOME/cache`` for :data:`LIVE_CATALOG_TTL_SECONDS`. ``None`` on ANY failure — callers fall
@@ -650,7 +681,7 @@ def fetch_live_catalog(*, force: bool = False) -> Optional[dict[str, Any]]:
     global _live_fetch_failed_until
     cache = _live_cache_path()
     try:
-        if not force and cache.is_file() and time.time() - cache.stat().st_mtime < LIVE_CATALOG_TTL_SECONDS:
+        if not force and cache.is_file() and _cache_is_fresh(cache, cache.stat(), LIVE_CATALOG_TTL_SECONDS):
             data = json.loads(cache.read_text(encoding="utf-8-sig"))
             _live_fetch_failed_until = 0.0
             return data
@@ -661,7 +692,6 @@ def fetch_live_catalog(*, force: bool = False) -> Optional[dict[str, Any]]:
     try:
         import httpx
         from hermes_constants import mkdir_under_hermes_home
-        from utils import atomic_write_text
 
         data = json.loads(_download_live_catalog(httpx))
         if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
@@ -669,7 +699,9 @@ def fetch_live_catalog(*, force: bool = False) -> Optional[dict[str, Any]]:
         mkdir_under_hermes_home(cache.parent)
         # Atomic: a concurrent reader (gateway, TUI, a second CLI) must never see a half-written
         # document, which would read as a fetch failure and start its own 60 s failure window.
-        atomic_write_text(cache, json.dumps(data), tmp_prefix=f"{cache.name}.tmp-")
+        content = json.dumps(data)
+        if not _revalidate_catalog(cache, content):
+            atomic_write_text(cache, content, tmp_prefix=f"{cache.name}.tmp-")
         _live_fetch_failed_until = 0.0
         return data
     except Exception as exc:
@@ -756,6 +788,11 @@ def _prefer_in_tree_entry(tree: PluginCatalogEntry, live: PluginCatalogEntry, tr
     return False
 
 
+def _tree_is_newer(data: dict) -> Optional[bool]:
+    live_t, tree_t = _live_generated_time(data), in_tree_catalog_time()
+    return (tree_t > live_t) if (live_t is not None and tree_t is not None) else None
+
+
 def entries_from_live_payload(data: Any, *, include_curated: bool = True) -> Optional[list[PluginCatalogEntry]]:
     """Parse and merge a live-catalog JSON payload with the in-tree catalog (newer pin wins).
     Returns ``None`` when *data* is not a valid non-empty catalog payload."""
@@ -768,17 +805,14 @@ def entries_from_live_payload(data: Any, *, include_curated: bool = True) -> Opt
                if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URLS[0]}#{i}")) is not None]
     if not entries:
         return None
-    live_t, tree_t = _live_generated_time(data), in_tree_catalog_time()
-    tree_is_newer = (tree_t > live_t) if (live_t is not None and tree_t is not None) else None
+    tree_is_newer = _tree_is_newer(data)
     # A current live document wins every pin. Only same-pin curated fields can
     # still come from the checkout, and the CLI text views don't show them.
     if tree_is_newer is False and not include_curated:
         return entries
     in_tree = {e.name: e for e in load_catalog()}
     raw_by_name = {str(raw.get("name")): raw for raw in raw_entries if isinstance(raw, dict)}
-    return [in_tree[e.name] if e.name in in_tree and _prefer_in_tree_entry(in_tree[e.name], e, tree_is_newer)
-            else _with_curated_fields(e, in_tree.get(e.name), raw_by_name.get(e.name) or {})
-            for e in entries]
+    return [_merge_live_entry(e, in_tree.get(e.name), raw_by_name[e.name], tree_is_newer) for e in entries]
 
 
 def live_cache_signature(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[str]:
@@ -789,7 +823,7 @@ def live_cache_signature(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[
         st = cache.stat()
     except OSError:
         return None
-    if time.time() - st.st_mtime >= max_age:
+    if not _cache_is_fresh(cache, st, max_age):
         return None
     return f"{st.st_mtime_ns}:{st.st_size}"
 
@@ -800,7 +834,7 @@ def load_catalog_cached(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[l
     older, or unreadable."""
     cache = _live_cache_path()
     try:
-        if time.time() - cache.stat().st_mtime >= max_age:
+        if not _cache_is_fresh(cache, cache.stat(), max_age):
             return None
         data = json.loads(cache.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -847,8 +881,10 @@ def load_catalog_live(*, include_curated: bool = True) -> list[PluginCatalogEntr
 _CURATED_FIELDS = ("onboarding", "title", "default")
 
 
-def _with_curated_fields(live: PluginCatalogEntry, tree: Optional[PluginCatalogEntry], raw: dict[str, Any]
-                         ) -> PluginCatalogEntry:
+def _merge_live_entry(live: PluginCatalogEntry, tree: Optional[PluginCatalogEntry], raw: dict[str, Any],
+                      tree_is_newer: Optional[bool]) -> PluginCatalogEntry:
+    if tree is not None and _prefer_in_tree_entry(tree, live, tree_is_newer):
+        return tree
     if tree is None or tree.sha != live.sha:
         return live
     missing = {key: getattr(tree, key) for key in _CURATED_FIELDS if key not in raw}
@@ -862,7 +898,24 @@ def live_removed_list() -> list[RemovedEntry]:
 
 def get_live_catalog_entry(name: str) -> Optional[PluginCatalogEntry]:
     """Exact lookup: saved install records name their entry, and must never drift to another one."""
-    return next((e for e in load_catalog_live() if e.name == name), None)
+    data = _catalog_payload()
+    if isinstance(data, dict) and isinstance(rows := data.get("entries"), list):
+        # A check needs just the installed pin. Avoid validating the whole live catalog
+        # and parsing every shipped YAML once per installed plugin.
+        matches = [(i, row) for i, row in enumerate(rows) if isinstance(row, dict) and str(row.get("name")) == name]
+        for i, row in matches:
+            live = entry_from_mapping(row, f"{LIVE_CATALOG_URLS[0]}#{i}")
+            if live is not None:
+                tree = get_catalog_entry(name)
+                newer = _tree_is_newer(data) if tree and tree.sha != live.sha else None
+                # As in the full catalog, the first valid pin wins and the last row
+                # determines which curated fields were explicitly supplied.
+                return _merge_live_entry(live, tree, matches[-1][1], newer)
+        # A valid catalog omitting a name is authoritative. Only a wholly unusable
+        # document permits falling back to a possibly older shipped pin.
+        if any(entry_from_mapping(row, f"{LIVE_CATALOG_URLS[0]}#{i}") for i, row in enumerate(rows)):
+            return None
+    return next((dataclasses.replace(e, shipped_fallback=True) for e in load_catalog() if e.name == name), None)
 
 
 def find_catalog_entry_for_user(

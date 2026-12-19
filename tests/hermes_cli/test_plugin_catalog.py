@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 
 import pytest
 
@@ -170,14 +171,49 @@ def test_newer_in_tree_pin_outranks_a_fresh_live_cache(tmp_path, monkeypatch):
     old, new = SHA, "a" * 40
     _fresh_cache(tmp_path, monkeypatch, {"generated_at": "2026-09-22T10:00:00Z",
                                          "entries": [_entry("shared", sha=old), _entry("live-only")], "removed": []})
-    monkeypatch.setattr(pc, "load_catalog", lambda catalog_dir=None: [pc.entry_from_mapping(_entry("shared", sha=new), "t")])
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    (tmp_path / "shared.yaml").write_text(yaml.safe_dump(_entry("shared", sha=new)))
     bump_time = pc._live_generated_time({"generated_at": "2026-09-22T10:00:00Z"}) + 3600
     monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: bump_time)
     by_name = {e.name: e for e in pc.load_catalog_live()}
     assert by_name["shared"].sha == new and "live-only" in by_name
+    assert pc.get_live_catalog_entry("shared") == by_name["shared"]
     # Control: a checkout whose catalog predates the doc takes the live pin.
     monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: bump_time - 7200)
     assert {e.name: e.sha for e in pc.load_catalog_live()}["shared"] == old
+    assert pc.get_live_catalog_entry("shared").sha == old
+
+
+def test_identical_refresh_renews_both_cache_windows_without_unsettling_defaults(tmp_path, monkeypatch):
+    doc = {"entries": [_entry()]}
+    cache = _fresh_cache(tmp_path, monkeypatch, doc)
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: None)
+    _serve(monkeypatch, doc)
+    now = time.time()
+    os.utime(cache, (now - pc.LIVE_CATALOG_TTL_SECONDS + 60,) * 2)
+    settled = pc.live_cache_signature()
+    assert settled is not None
+    assert pc.fetch_live_catalog(force=True) == doc
+    with monkeypatch.context() as m:
+        m.setattr(pc.time, "time", lambda: now + pc.LIVE_CATALOG_TTL_SECONDS - 60)
+        m.setattr(pc, "_download_live_catalog", lambda *_: pytest.fail("unexpected refresh"))
+        assert pc.live_cache_signature() == settled
+        assert pc.fetch_live_catalog() == doc
+        assert pc.load_catalog_cached()[0].name == "good-plugin"
+        m.setattr(pc.time, "time", lambda: now + pc.LIVE_CATALOG_MAX_STALE_SECONDS - 60)
+        assert pc.live_cache_signature() is None
+        assert pc._stale_live_cache(cache) == doc
+        m.setattr(pc.time, "time", lambda: now + pc.LIVE_CATALOG_MAX_STALE_SECONDS + 60)
+        assert pc._stale_live_cache(cache)["entries"] == []
+    os.utime(cache, (1, 1))
+    assert pc.live_cache_signature() is None
+    assert pc.fetch_live_catalog(force=True) == doc
+    assert pc.live_cache_signature() is not None
+    changed = {"entries": [_entry("changed")]}
+    _serve(monkeypatch, changed)
+    assert pc.fetch_live_catalog(force=True) == changed
+    assert json.loads(cache.read_text()) == changed
 
 
 def test_live_cache_write_never_truncates_the_previous_copy(tmp_path, monkeypatch):
@@ -524,8 +560,6 @@ def test_an_endless_gzip_stream_that_inflates_to_nothing_stops_at_the_cap(tmp_pa
 
 def test_load_catalog_cached_merges_like_live_without_network(tmp_path, monkeypatch):
     """load_catalog_cached reuses entries_from_live_payload without HTTP and returns None past TTL."""
-    import time
-
     in_tree_dir = tmp_path / "catalog"
     in_tree_dir.mkdir()
     newer_sha = "b" * 40
@@ -615,3 +649,59 @@ def test_get_catalog_entry_skips_unrelated_yaml_files(tmp_path, monkeypatch):
     parsed.clear()
     assert pc.get_catalog_entry("no-such-plugin", catalog_dir=tmp_path) is None
     assert not any(name.startswith("unrelated-") for name in parsed)
+
+
+def test_named_lookup_reads_only_its_manifest_and_supports_renamed_files(tmp_path, monkeypatch):
+    for name in ("alpha", "beta"):
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(_entry(name)), encoding="utf-8")
+    reads = []
+    read = pc._read_yaml
+    monkeypatch.setattr(pc, "_read_yaml", lambda path: reads.append(path.name) or read(path))
+    entry = pc.get_catalog_entry("beta", tmp_path)
+    assert reads == ["beta.yaml"]
+    entry.capabilities.provides_tools.clear()
+    (tmp_path / "alpha.yaml").rename(tmp_path / "custom.yaml")
+    assert pc.get_catalog_entry("alpha", tmp_path).name == "alpha"
+    assert pc.get_catalog_entry("beta", tmp_path).capabilities.provides_tools == ["t1"]
+
+
+def test_live_pin_lookup_only_parses_the_requested_plugin(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    for name in ("alpha", "beta"):
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(_entry(name, title="Local title")))
+    _fresh_cache(tmp_path, monkeypatch, {"entries": [_entry("alpha"), _entry("beta")]})
+    parsed = []
+    parse = pc.entry_from_mapping
+    monkeypatch.setattr(pc, "entry_from_mapping", lambda row, label: parsed.append(row["name"]) or parse(row, label))
+    assert pc.get_live_catalog_entry("beta").title == "Local title"
+    assert set(parsed) == {"beta"}
+
+
+def test_exact_lookup_agrees_with_catalog_on_pin_and_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: None)
+    (tmp_path / "custom.yaml").write_text(yaml.safe_dump(_entry("target", version="2")))
+    for entries in ([_entry("target", sha="a" * 40, version="1")],
+                    [_entry("target", sha="a" * 40, version="3")],
+                    [_entry("other"), _entry("target", sha="broken")], [_entry("broken", sha="bad")], []):
+        _fresh_cache(tmp_path, monkeypatch, {"entries": entries})
+        expected = next((e for e in pc.load_catalog_live() if e.name == "target"), None)
+        actual = pc.get_live_catalog_entry("target")
+        assert actual == expected
+        if expected is not None:
+            assert actual.shipped_fallback == expected.shipped_fallback
+    monkeypatch.setattr(pc, "fetch_live_catalog", lambda: None)
+    assert pc.get_live_catalog_entry("target").shipped_fallback
+
+
+def test_exact_lookup_uses_first_valid_pin_and_last_rows_explicit_fields(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: None)
+    (tmp_path / "target.yaml").write_text(yaml.safe_dump(_entry("target", title="Local", onboarding=True)))
+    _fresh_cache(tmp_path, monkeypatch, {"entries": [
+        _entry("target", sha="bad"), _entry("target"),
+        _entry("target", sha="b" * 40, title="", onboarding=False),
+    ]})
+    entry = pc.get_live_catalog_entry("target")
+    assert entry == pc.load_catalog_live()[0]
+    assert (entry.sha, entry.title, entry.onboarding) == (SHA, "", False)
