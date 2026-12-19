@@ -99,14 +99,17 @@ _NAME_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 _DEFAULT_SPEC_CLAUSE_RE = re.compile(r"^\s*(>=|<=|==|!=|>|<)\s*\d+(\.\d+)*\s*$")
 
 
+def _default_spec(raw: Any) -> bool:
+    return isinstance(raw, str) and all(_DEFAULT_SPEC_CLAUSE_RE.match(part) for part in raw.split(","))
+
+
 def _default_here(raw: Any) -> bool:
     """``default: true``, or ``default: ">=X"``: a default from Hermes X on, judged like ``requires_hermes`` (an
     unknown version passes). Cores before the spec form read only ``true``, so they skip the entry: that is how a
     plugin replacing a platform those cores still bundle becomes a default only on the release that drops it."""
     if raw is True:
         return True
-    if not isinstance(raw, str) or not raw.strip() or not all(
-            _DEFAULT_SPEC_CLAUSE_RE.match(clause) for clause in raw.split(",")):
+    if not _default_spec(raw):
         return False
     from hermes_cli.plugins_manifest import requires_hermes_error
     return requires_hermes_error({"requires_hermes": raw}) is None
@@ -241,7 +244,12 @@ def _reviewed_scan_findings(raw: Any, label: str) -> tuple[ReviewedScanFinding, 
     return parsed
 
 
-def entry_from_mapping(data: Any, label: str) -> Optional[PluginCatalogEntry]:
+_PendingDefaults = list[tuple[PluginCatalogEntry, str]]
+
+
+def entry_from_mapping(
+    data: Any, label: str, *, pending: _PendingDefaults | None = None,
+) -> Optional[PluginCatalogEntry]:
     """Validate one entry mapping (YAML file or live-JSON element); ``None`` + warning on any failure."""
     if not isinstance(data, dict):
         logger.warning("Plugin catalog: %s: entry must be a mapping", label)
@@ -276,7 +284,9 @@ def entry_from_mapping(data: Any, label: str) -> Optional[PluginCatalogEntry]:
     if docs_url and not is_https_url(docs_url):
         logger.warning("Plugin catalog: %s: ignoring docs_url %r (must be an https URL)", label, docs_url)
         docs_url = ""
-    default = _default_here(data.get("default"))
+    raw = data.get("default")
+    queue = pending if tier in DEFAULT_TIERS and _default_spec(raw) else None
+    default = queue is None and _default_here(raw)
     if default and tier not in DEFAULT_TIERS:
         logger.warning("Plugin catalog: %s: ignoring default: true (tier %s; only %s entries ship by default)",
                        label, tier, "/".join(sorted(DEFAULT_TIERS)))
@@ -284,7 +294,7 @@ def entry_from_mapping(data: Any, label: str) -> Optional[PluginCatalogEntry]:
     screenshots = [s for s in _str_list(data.get("screenshots")) if is_allowed_image_url(s)]
     if len(screenshots) != len(_str_list(data.get("screenshots"))):
         logger.warning("Plugin catalog: %s: ignoring screenshots off GitHub hosts", label)
-    return PluginCatalogEntry(
+    entry = PluginCatalogEntry(
         name=name, repo=repo, sha=sha,
         description=str(data.get("description") or "").strip(),
         maintainer=str(data.get("maintainer") or "").strip(), tier=tier, category=category,
@@ -300,6 +310,13 @@ def entry_from_mapping(data: Any, label: str) -> Optional[PluginCatalogEntry]:
             provides_middleware=_str_list(caps.get("provides_middleware")),
             requires_env=_str_list(caps.get("requires_env"))),
     )
+    # Overlap version discovery with parsing the remaining entries of a full load.
+    if queue is not None:
+        if not queue:
+            from hermes_cli.version_info import prefetch_version_info
+            prefetch_version_info()
+        queue.append((entry, raw))
+    return entry
 
 
 _YAML_CACHE: dict[Path, tuple[tuple, Any]] = {}
@@ -323,7 +340,7 @@ def _read_yaml(path: Path) -> Any:
             if cached is not None and cached[0] == signature:
                 data = cached[1]
             else:
-                data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+                data = yaml.safe_load_small_document(path.read_text(encoding="utf-8-sig")) or {}
                 if len(_YAML_CACHE) >= _YAML_CACHE_MAX:
                     _YAML_CACHE.clear()
                 _YAML_CACHE[path] = (signature, data)
@@ -356,9 +373,15 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
     if catalog_dir is None:
         with _YAML_CACHE_LOCK:
             plugin_catalog_store.adopt(root, _YAML_CACHE)
-    parsed = [(path, _read_yaml(path)) for path in paths]
-    entries = [entry for path, data in parsed
-               if data is not None and (entry := entry_from_mapping(data, str(path))) is not None]
+    entries = []
+    pending: _PendingDefaults = []
+    for path in paths:
+        data = _read_yaml(path)
+        entry = entry_from_mapping(data, str(path), pending=pending) if data is not None else None
+        if entry is not None:
+            entries.append(entry)
+    for entry, spec in pending:
+        entry.default = _default_here(spec)
     if catalog_dir is None:
         with _YAML_CACHE_LOCK:
             held = [(path, _YAML_CACHE[path]) for path in paths if path in _YAML_CACHE]
@@ -901,18 +924,21 @@ def entries_from_live_payload(data: Any, *, include_curated: bool = True) -> Opt
     raw_entries = data.get("entries")
     if not isinstance(raw_entries, list) or not raw_entries:
         return None
+    pending: _PendingDefaults = []
     entries = [e for i, raw in enumerate(raw_entries)
-               if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URLS[0]}#{i}")) is not None]
+               if (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URLS[0]}#{i}", pending=pending)) is not None]
     if not entries:
         return None
     # Text views can skip the checkout when the live pins win. Curated
     # views need it anyway, so defer the git probe until a pin differs.
     tree_is_newer = _tree_is_newer(data) if not include_curated else None
-    if tree_is_newer is False:
-        return entries
-    in_tree = {e.name: e for e in load_catalog()}
+    in_tree = {} if tree_is_newer is False else {e.name: e for e in load_catalog()}
     if include_curated and any(e.name in in_tree and e.sha != in_tree[e.name].sha for e in entries):
         tree_is_newer = _tree_is_newer(data)
+    for entry, spec in pending:
+        entry.default = _default_here(spec)
+    if not in_tree:
+        return entries
     raw_by_name = {str(raw.get("name")): raw for raw in raw_entries if isinstance(raw, dict)}
     return [_merge_live_entry(e, in_tree.get(e.name), raw_by_name[e.name], tree_is_newer) for e in entries]
 
