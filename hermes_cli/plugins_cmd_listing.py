@@ -95,7 +95,8 @@ def cmd_list(args: Any | None = None) -> None:
     pins = _pc()._read_install_metadata()
     # One kill-list resolution for the whole listing: resolving per row costs a live-catalog
     # fetch per installed plugin when the catalog host is slow or unreachable.
-    removed_entries = catalog.resolved_removed_entries()
+    plain = getattr(args, "plain", False) and not getattr(args, "json", False)
+    removed_entries = None if plain else catalog.resolved_removed_entries()
     active = _pc()._category_active_names()
     rows = []
     manifest_errors = []
@@ -108,7 +109,7 @@ def cmd_list(args: Any | None = None) -> None:
             manifest_errors.append((name, error))
         pin = _pc()._pin_annotation(name, pins) if source in {"user", "git"} else None
         rows.append((name, status, str(version), description, catalog.catalog_annotation(directory) or pin or source,
-                     catalog.removed_annotation(name, directory, removed_entries)))
+                     catalog.removed_annotation(name, directory, removed_entries) if removed_entries else None))
 
     if getattr(args, "json", False) or getattr(args, "plain", False):
         for name, error in manifest_errors:  # stderr, so stdout stays machine-readable
