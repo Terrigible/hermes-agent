@@ -163,6 +163,43 @@ def _fresh_cache(tmp_path, monkeypatch, doc: dict):
     return cache
 
 
+def test_full_merge_keeps_profile_data_and_caller_mutations_separate(tmp_path, monkeypatch):
+    from agent.runtime_scope import bind_profile_scope
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    (tree / "demo.yaml").write_text(yaml.safe_dump(_entry("demo", title="Shipped")))
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tree)
+    url = "https://example.org/docs"
+    first, second = tmp_path / "first", tmp_path / "second"
+    for home in (first, second):
+        entry = _entry("demo", description=home.name, docs_url=url, image=url)
+        if home == second:
+            entry["title"] = "Live"
+        cache = home / "cache" / "plugin-catalog.json"
+        cache.parent.mkdir(parents=True)
+        cache.write_text(json.dumps({"entries": [entry]}), encoding="utf-8-sig")
+
+    def read_one():
+        entries = pc.load_catalog_cached()
+        assert entries is not None and len(entries) == 1
+        return entries[0]
+
+    with bind_profile_scope(first, hydrate_secrets=False):
+        row = read_one()
+        assert (row.title, row.docs_url, row.image) == ("Shipped", url, "")
+        row.title = "Changed"
+        row.capabilities.provides_tools.clear()
+    with bind_profile_scope(second, hydrate_secrets=False):
+        row = read_one()
+        assert (row.title, row.description) == ("Live", "second")
+        pc.invalidate_live_cache_for_home(second)
+        assert pc.load_catalog_cached() is None
+    with bind_profile_scope(first, hydrate_secrets=False):
+        row = read_one()
+        assert (row.title, row.description, row.capabilities.provides_tools) == ("Shipped", "first", ["t1"])
+
+
 def test_newer_in_tree_pin_outranks_a_fresh_live_cache(tmp_path, monkeypatch):
     """Right after `hermes update` bumps an in-tree pin, a live cache fetched BEFORE the bump must not
     re-install the old sha: for the same entry the newer catalog wins (checkout catalog commit time vs

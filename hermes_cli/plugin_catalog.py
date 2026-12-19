@@ -27,8 +27,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from functools import cache
-from pathlib import Path
+from functools import cache, lru_cache
+from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional
 
 import hermes_yaml as yaml
@@ -75,21 +75,34 @@ IMAGE_HOSTS = ("raw.githubusercontent.com", "github.com")
 IMAGE_HOST_SUFFIX = ".githubusercontent.com"
 
 
-def is_allowed_image_url(url: str) -> bool:
+def _https_host(url: str) -> str:
     from urllib.parse import urlsplit
     parts = urlsplit(url)
-    host = (parts.hostname or "").lower()
-    return parts.scheme == "https" and bool(host) and (host in IMAGE_HOSTS or host.endswith(IMAGE_HOST_SUFFIX))
+    return (parts.hostname or "").lower() if parts.scheme == "https" else ""
+
+
+# A full merge checks thousands of identical URLs twice, well beyond urlsplit's own cache.
+# Only the host depends on the URL alone. Keep policy checks outside and bound retained text.
+_cached_https_host = lru_cache(maxsize=8192)(_https_host)
+
+
+def _catalog_host(url: str) -> str:
+    return _cached_https_host(url) if len(url) <= 512 else _https_host(url)
+
+
+def is_allowed_image_url(url: str) -> bool:
+    host = _catalog_host(url)
+    return host in IMAGE_HOSTS or host.endswith(IMAGE_HOST_SUFFIX)
 
 
 def is_https_url(url: str) -> bool:
     """``docs_url`` lands in an ``<a href>`` on the dashboard: any https host, never ``javascript:``/``data:``."""
-    from urllib.parse import urlsplit
     try:
-        parts = urlsplit(url)
+        return bool(_catalog_host(url).strip())
     except ValueError:  # "https://[": a malformed authority drops the link, never the whole catalog
         return False
-    return parts.scheme == "https" and bool((parts.hostname or "").strip())
+
+
 _NAME_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
 # One clause of a ``default: ">=X"`` spec: the validator's requires_hermes comparator, so a typo is no default.
 _DEFAULT_SPEC_CLAUSE_RE = re.compile(r"^\s*(>=|<=|==|!=|>|<)\s*\d+(\.\d+)*\s*$")
@@ -277,8 +290,9 @@ def entry_from_mapping(data: Any, label: str) -> Optional[PluginCatalogEntry]:
         logger.warning("Plugin catalog: %s: ignoring default: true (tier %s; only %s entries ship by default)",
                        label, tier, "/".join(sorted(DEFAULT_TIERS)))
         default = False
-    screenshots = [s for s in _str_list(data.get("screenshots")) if is_allowed_image_url(s)]
-    if len(screenshots) != len(_str_list(data.get("screenshots"))):
+    shots = _str_list(data.get("screenshots"))
+    screenshots = [s for s in shots if is_allowed_image_url(s)]
+    if len(screenshots) != len(shots):
         logger.warning("Plugin catalog: %s: ignoring screenshots off GitHub hosts", label)
     return PluginCatalogEntry(
         name=name, repo=repo, sha=sha,
@@ -319,7 +333,7 @@ def _read_yaml(path: Path) -> Any:
             if cached is not None and cached[0] == signature:
                 data = cached[1]
             else:
-                data = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
+                data = yaml.safe_load_small_document(path.read_text(encoding="utf-8-sig")) or {}
                 if len(_YAML_CACHE) >= _YAML_CACHE_MAX:
                     _YAML_CACHE.clear()
                 _YAML_CACHE[path] = (signature, data)
@@ -347,11 +361,12 @@ def load_catalog(catalog_dir: Optional[Path] = None) -> list[PluginCatalogEntry]
     if not root.is_dir():
         return []
     entries = []
-    for path in sorted(root.glob("*.yaml")):
+    # All paths share a parent. Avoid repeatedly comparing path components on POSIX,
+    # retaining pathlib's case-insensitive ordering on Windows.
+    for path in sorted(root.glob("*.yaml"), key=str if isinstance(root, PurePosixPath) else None):
         if path.name == "removed.yaml":
             continue
-        data = _read_yaml(path)
-        entry = entry_from_mapping(data, str(path)) if data is not None else None
+        entry = _load_catalog_file(path)
         if entry is not None:
             entries.append(entry)
     return entries
@@ -530,6 +545,12 @@ def live_fetch_recently_failed() -> bool:
     return time.time() < _live_fetch_failed_until
 
 
+def _read_live_cache(cache: Path) -> Any:
+    # Avoid universal-newline translation on a multi-megabyte document. Decode explicitly
+    # to keep the cache UTF-8 only (json.loads(bytes) also accepts UTF-16 and UTF-32).
+    return json.loads(cache.read_bytes().decode("utf-8-sig"))
+
+
 def _stale_live_cache(cache: Path) -> Optional[dict[str, Any]]:
     """A previously fetched copy still beats the in-tree one when the network is down — for
     :data:`LIVE_CATALOG_MAX_STALE_SECONDS`. Past that its pins may trail the checkout's own catalog
@@ -539,7 +560,7 @@ def _stale_live_cache(cache: Path) -> Optional[dict[str, Any]]:
     try:
         if not cache.is_file():
             return None
-        data = json.loads(cache.read_text(encoding="utf-8-sig"))
+        data = _read_live_cache(cache)
         if not isinstance(data, dict):
             return None
         if time.time() - cache.stat().st_mtime > LIVE_CATALOG_MAX_STALE_SECONDS:
@@ -632,7 +653,7 @@ def fetch_live_catalog(*, force: bool = False) -> Optional[dict[str, Any]]:
     cache = _live_cache_path()
     try:
         if not force and cache.is_file() and time.time() - cache.stat().st_mtime < LIVE_CATALOG_TTL_SECONDS:
-            data = json.loads(cache.read_text(encoding="utf-8-sig"))
+            data = _read_live_cache(cache)
             _live_fetch_failed_until = 0.0
             return data
     except Exception as exc:
@@ -783,7 +804,7 @@ def load_catalog_cached(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[l
     try:
         if time.time() - cache.stat().st_mtime >= max_age:
             return None
-        data = json.loads(cache.read_text(encoding="utf-8-sig"))
+        data = _read_live_cache(cache)
     except (OSError, ValueError):
         return None
     return entries_from_live_payload(data)
@@ -832,8 +853,11 @@ def _with_curated_fields(live: PluginCatalogEntry, tree: Optional[PluginCatalogE
                          ) -> PluginCatalogEntry:
     if tree is None or tree.sha != live.sha:
         return live
-    missing = {key: getattr(tree, key) for key in _CURATED_FIELDS if key not in raw}
-    return dataclasses.replace(live, **missing) if missing else live
+    # Each live entry was just constructed for this result, even on a cache hit.
+    for key in _CURATED_FIELDS:
+        if key not in raw:
+            setattr(live, key, getattr(tree, key))
+    return live
 
 
 def live_removed_list() -> list[RemovedEntry]:
