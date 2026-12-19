@@ -1,0 +1,228 @@
+# Standalone GitHub-hosted benchmark for a public repository.
+# One push to bench/ty-github can run this file without a default-branch change.
+# If installed on the default branch, it can also be started manually from Actions.
+name: Compare sequential and concurrent ty checks
+on:
+  workflow_dispatch:
+  push:
+    branches: [bench/ty-github]
+    paths: [.github/workflows/ty-github.yml]
+
+permissions: {}
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Report runner resources
+        run: |
+          uname -a
+          lscpu
+          free -m
+          cat /proc/swaps
+          python3 --version
+      - name: Fetch pinned public revisions and ty without a checkout token
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir ty-pairs
+          cd ty-pairs
+          curl -fsSL --retry 3 -o ty.whl https://files.pythonhosted.org/packages/aa/48/527d2d7fbf6649785b06b25bec3383053cbd37742bf23dd2fb8a9c90c42e/ty-1.1.0-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl
+          echo 'c6e0858d96add9057b2509d445d2514fa80f085e5263e97ac47f8c2f374d2169  ty.whl' | sha256sum -c -
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          with ZipFile("ty.whl") as wheel:
+              Path("ty").write_bytes(wheel.read("ty-1.1.0.data/scripts/ty"))
+          PY
+          chmod +x ty
+          ./ty --version
+          test "$(./ty --version)" = "ty 1.1.0"
+          sparse=b84ddd3d83c211413dfca08a2768b920b3cc2145
+          full=3f72e33afdd75cc39205884ee42b779b4ebcaf5c
+          fix=4da4942f51b05b0768017c71410285dfe23aa1ac
+          git init -q source
+          git -C source fetch --no-tags --depth=2 https://github.com/NousResearch/hermes-agent.git "$sparse" "$full" "$fix"
+          git -C source diff "$fix^" "$fix" > fix.patch
+          git -C source diff --name-only "$fix^" "$fix" -- '*.py' > changed
+          mapfile -t paths < changed
+          test "${#paths[@]}" = 7
+          cat changed
+          for job in sparse full; do
+            rev=${!job}
+            git -C source diff --exit-code "$rev" "$fix^" -- "${paths[@]}"
+            mkdir -p "$job/base"
+            git -C source archive "$rev" | tar -x -C "$job/base"
+            grep -F '"ty==1.1.0"' "$job/base/pyproject.toml"
+            cp -a "$job/base" "$job/head"
+            (cd "$job/head" && git apply ../../fix.patch)
+            mkdir "$job"/{head,base}/.git
+          done
+          mkdir -p empty/{lib/python3.{13,14}/site-packages,Lib/site-packages}
+          printf 'home = /usr/bin\ninclude-system-site-packages = false\n' > empty/pyvenv.cfg
+      - name: Alternate schedules on the same VM and verify diagnostic parity
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/ty-pairs"
+          python3 -u - <<'PY'
+          import hashlib
+          import json
+          import os
+          import select
+          import subprocess
+          import time
+          from pathlib import Path
+          from statistics import median
+
+          root = Path.cwd()
+          env = {"PATH": "/usr/bin:/bin", "HOME": str(root), "LANG": "C.UTF-8"}
+          cpus = sorted(os.sched_getaffinity(0))
+          paths = Path("changed").read_text().splitlines()
+          reference = {}
+          summary = Path(os.environ["GITHUB_STEP_SUMMARY"])
+
+
+          def report(line=""):
+              print(line, flush=True)
+              with summary.open("a") as out:
+                  print(line, file=out)
+
+
+          def memory():
+              with open("/proc/meminfo") as f:
+                  avail = next(int(s.split()[1]) for s in f if s.startswith("MemAvailable:"))
+              with open("/proc/vmstat") as f:
+                  pages = {s.split()[0]: int(s.split()[1]) for s in f if s.startswith("pswp")}
+              return avail // 1024, pages["pswpin"], pages["pswpout"]
+
+
+          def diagnostics(job, side):
+              records = json.loads(Path(f"{side}.json").read_bytes())
+              if not isinstance(records, list):
+                  raise ValueError("Expected a GitLab JSON array")
+              data = "\n".join(sorted(json.dumps(x, sort_keys=True) for x in records))
+              result = (len(records), hashlib.sha256(data.encode()).hexdigest())
+              if result != reference.setdefault((job, side), result):
+                  raise RuntimeError(f"Diagnostic mismatch for {job} {side}: {result}")
+              return result
+
+
+          def trial(job, schedule, index):
+              cmd = [str(root / "ty"), "check", "--output-format", "gitlab", "--exit-zero"]
+              cmd += ["--", *paths] if job == "sparse" else ["--python", str(root / "empty")]
+              live, codes = {}, {}
+              peak = cpu = swapped = 0
+              low, page_in, page_out = memory()
+              reason = ""
+              if job == "full" and low < 8192:
+                  raise RuntimeError(f"Insufficient memory for full benchmark ({low} MiB available)")
+
+              def launch(side):
+                  with open(f"{side}.json", "wb") as out:
+                      proc = subprocess.Popen(cmd, cwd=root / job / side, env=env,
+                                              stdin=subprocess.DEVNULL, stdout=out)
+                  try:
+                      live[os.pidfd_open(proc.pid)] = (side, proc)
+                  except OSError:
+                      proc.kill()
+                      proc.wait()
+                      raise
+
+              start = time.monotonic()
+              try:
+                  launch("head")
+                  if schedule == "concurrent":
+                      launch("base")
+                  while live:
+                      rss = swap = 0
+                      for _, proc in live.values():
+                          with open(f"/proc/{proc.pid}/status") as status:
+                              for line in status:
+                                  if line.startswith("VmRSS:"):
+                                      rss += int(line.split()[1])
+                                  elif line.startswith("VmSwap:"):
+                                      swap += int(line.split()[1])
+                      peak, swapped = max(peak, rss), max(swapped, swap)
+                      avail, i, o = memory()
+                      low = min(low, avail)
+                      if avail < 1400 or swap > 4096 or (o - page_out) * os.sysconf("SC_PAGE_SIZE") > 64 * 2**20:
+                          reason = "memory or swap cutoff"
+                      if time.monotonic() - start > 300:
+                          reason = "timeout"
+                      if reason:
+                          for _, proc in live.values():
+                              proc.kill()
+                      # A pidfd wakes immediately on exit, avoiding a polling delay between serial scans.
+                      ready, _, _ = select.select(list(live), [], [], 0.003 if job == "sparse" else 0.02)
+                      for fd in ready:
+                          name, proc = live.pop(fd)
+                          os.close(fd)
+                          _, status, usage = os.wait4(proc.pid, 0)
+                          codes[name] = proc.returncode = os.waitstatus_to_exitcode(status)
+                          cpu += usage.ru_utime + usage.ru_stime
+                          if proc.returncode and not reason:
+                              reason = f"{name} exited {proc.returncode}"
+                      if not reason and not live and "base" not in codes:
+                          launch("base")
+                  wall = time.monotonic() - start
+              finally:
+                  for fd, (_, proc) in live.items():
+                      proc.kill()
+                      proc.wait()
+                      os.close(fd)
+              _, i, o = memory()
+              row = dict(job=job, schedule=schedule, round=index, wall_s=wall, cpu_s=cpu,
+                         peak_MiB=peak / 1024, available_min_MiB=low, swap_KiB=swapped,
+                         in_pages=i - page_in, out_pages=o - page_out, exit_codes=codes, stop=reason)
+              print(json.dumps(row), flush=True)
+              if reason:
+                  raise RuntimeError(f"Stopped {job} {schedule}, round {index}: {reason}")
+              for side in ("head", "base"):
+                  diagnostics(job, side)
+              return row
+
+
+          def series(job, count):
+              schedules = ["sequential", "concurrent"]
+              by_mode = {s: [] for s in schedules}
+              report(f"### {job} · {count} paired rounds")
+              for index in range(count + 1):
+                  # Round zero warms both schedules. Reverse the first schedule on every round.
+                  for mode in schedules if index % 2 else schedules[::-1]:
+                      row = trial(job, mode, index)
+                      if index:
+                          by_mode[mode].append(row)
+                      time.sleep(0.5)
+              report("|Schedule|Wall s|CPU s|Peak RSS MiB|Max ty swap KiB|VM pages in/out|")
+              report("|---|---:|---:|---:|---:|---:|")
+              for mode, rows in by_mode.items():
+                  metrics = [median(r[key] for r in rows) for key in ("wall_s", "cpu_s", "peak_MiB")]
+                  swap = max(r["swap_KiB"] for r in rows)
+                  ins, outs = [sum(r[k] for r in rows) for k in ("in_pages", "out_pages")]
+                  report(f"|{mode}|{metrics[0]:.4f}|{metrics[1]:.4f}|{metrics[2]:.1f}|{swap}|{ins}/{outs}|")
+              seq, con = by_mode.values()
+              wins = sum(a["wall_s"] > b["wall_s"] for a, b in zip(seq, con))
+              report()
+              report(f"Concurrent finished first in {wins}/{count} rounds. Diagnostic parity passed.")
+              for side in ("head", "base"):
+                  n, digest = reference[job, side]
+                  report(f"- {side} · {n} records · SHA-256 `{digest}`")
+              if any(r["swap_KiB"] or r["out_pages"] for rows in by_mode.values() for r in rows):
+                  report("**Swap activity detected. Interpret timing differences with caution.**")
+              report()
+
+
+          report("## ty 1.1.0 · cache misses")
+          report(f"Allowed CPUs {cpus}. Wall, CPU and combined peak RSS are medians. Round zero is excluded.")
+          report()
+          if len(cpus) != 4:
+              raise RuntimeError(f"Expected four available CPUs, found {cpus}")
+          try:
+              series("sparse", 16)
+              series("full", 4)
+          except Exception as exc:
+              report(f"**Incomplete benchmark** · {exc}")
+              raise
+          PY
