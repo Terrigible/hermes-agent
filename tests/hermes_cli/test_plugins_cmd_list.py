@@ -23,6 +23,8 @@ def _args(**kwargs):
 
 
 def test_cmd_list_plain_compact_output(monkeypatch, capsys):
+    monkeypatch.setattr("hermes_cli.plugin_catalog.fetch_live_catalog",
+                        lambda **_: pytest.fail("plain inventory should not contact the catalog"))
     entries = [
         ("disk-cleanup", "2.0.0", "Bundled", "bundled", None, "disk-cleanup"),
         ("web-search-plus", "2.2.0", "Search", "git", None, "web-search-plus"),
@@ -54,6 +56,16 @@ def test_cmd_list_survives_corrupt_install_metadata(monkeypatch, capsys):
     captured = capsys.readouterr()
     assert [row["name"] for row in json.loads(captured.out)] == ["web-search-plus"]  # stdout stays JSON
     assert "Could not read plugin install metadata" in captured.err
+
+
+def test_json_keeps_removal_reasons_even_with_plain(monkeypatch, capsys):
+    entries = [("removed-plugin", "1.0", "", "user", None, "removed-plugin")]
+    monkeypatch.setattr(plugins_cmd, "_discover_all_plugins", lambda: plugins_cmd._PluginInventory(entries))
+    monkeypatch.setattr("hermes_cli.plugin_catalog.fetch_live_catalog", lambda: {
+        "entries": [], "removed": [{"name": "removed-plugin", "reason": "withdrawn"}],
+    })
+    plugins_cmd.cmd_list(_args(plain=True, json=True))
+    assert json.loads(capsys.readouterr().out)[0]["removed"] == "withdrawn"
 
 
 def test_discover_all_plugins_includes_entrypoint_plugins(monkeypatch, tmp_path):

@@ -68,14 +68,17 @@ def test_old_keys_stay_aliases_of_the_catalog_plugins():
     assert "teams_pipeline" in lcm.legacy_plugin_keys("teams-pipeline")
 
 
-def test_the_old_bundled_name_finds_the_catalog_entry_but_saved_names_stay_exact(monkeypatch):
+def test_the_old_bundled_name_finds_the_catalog_entry_but_saved_names_stay_exact(monkeypatch, tmp_path):
     """`hermes plugins install|info google_meet` accept the old name; a saved install record's name
     (update / repin) never drifts to another entry."""
-    entries = [SimpleNamespace(name="google-meet"), SimpleNamespace(name="teams-pipeline")]
-    monkeypatch.setattr(plugin_catalog, "load_catalog_live", lambda: entries)
-    assert plugin_catalog.find_catalog_entry_for_user("google_meet") is entries[0]
-    assert plugin_catalog.find_catalog_entry_for_user("teams_pipeline") is entries[1]
-    assert plugin_catalog.find_catalog_entry_for_user("google-meet") is entries[0]
+    entries = [{"name": name, "repo": f"https://example.org/{name}", "sha": "a" * 40}
+               for name in ("google-meet", "teams-pipeline")]
+    monkeypatch.setattr(plugin_catalog, "fetch_live_catalog", lambda: {"entries": entries})
+    monkeypatch.setattr(plugin_catalog, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(plugin_catalog, "in_tree_catalog_time", lambda: None)
+    assert plugin_catalog.find_catalog_entry_for_user("google_meet").name == "google-meet"
+    assert plugin_catalog.find_catalog_entry_for_user("teams_pipeline").name == "teams-pipeline"
+    assert plugin_catalog.find_catalog_entry_for_user("google-meet").name == "google-meet"
     assert plugin_catalog.get_live_catalog_entry("google_meet") is None
 
 
