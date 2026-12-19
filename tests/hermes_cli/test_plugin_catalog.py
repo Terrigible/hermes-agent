@@ -676,3 +676,55 @@ def test_named_lookup_reads_only_its_manifest_and_supports_renamed_files(tmp_pat
     (tmp_path / "alpha.yaml").rename(tmp_path / "custom.yaml")
     assert pc.get_catalog_entry("alpha", tmp_path).name == "alpha"
     assert pc.get_catalog_entry("beta", tmp_path).capabilities.provides_tools == ["t1"]
+
+
+def test_full_loads_decode_unchanged_live_bytes_once_and_notice_a_same_tick_edit(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path / "empty")
+    cache = _fresh_cache(tmp_path, monkeypatch, {"entries": [_entry("first")]})
+    stamp = cache.stat()
+    initial = cache.read_text()
+    loads = json.loads
+    decoded = []
+
+    def record_load(text, *args, **kwargs):
+        if text == initial:
+            decoded.append(text)
+        return loads(text, *args, **kwargs)
+
+    monkeypatch.setattr(pc.json, "loads", record_load)
+    assert [e.name for e in pc.load_catalog_live()] == ["first"]
+    cached = pc.load_catalog_cached()
+    assert cached and cached[0].name == "first"
+    assert len(decoded) == 1
+
+    # The public raw document is caller-owned, even while the full loaders share decoded data.
+    raw = pc.fetch_live_catalog()
+    assert raw is not None
+    raw["entries"][0]["name"] = "mutated"
+    assert [e.name for e in pc.load_catalog_live()] == ["first"]
+    cache.write_text(initial.replace("first", "other"))
+    os.utime(cache, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    assert [e.name for e in pc.load_catalog_live()] == ["other"]
+
+
+def test_full_loads_resolve_version_defaults_before_merging_and_returning(tmp_path, monkeypatch):
+    from hermes_cli import plugins_manifest, version_info
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tree)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 0)
+    monkeypatch.setattr(version_info, "prefetch_version_info", lambda: None)
+    running = "2.0.0"
+    monkeypatch.setattr(plugins_manifest, "running_hermes_version", lambda: running)
+    shipped = _entry("shipped", tier="official", default=">=2")
+    (tree / "shipped.yaml").write_text(yaml.safe_dump(shipped))
+    _fresh_cache(tmp_path, monkeypatch, {
+        "generated_at": "2026-09-22T10:00:00Z",
+        "entries": [_entry("shipped", tier="official"), _entry("live", tier="verified", default=">=2")],
+    })
+
+    assert [e.default for e in pc.load_catalog_live()] == [True, True]
+    assert [e.default for e in pc.load_catalog_live(include_curated=False)] == [False, True]
+    running = "1.0.0"
+    assert [e.default for e in pc.load_catalog_live()] == [False, False]

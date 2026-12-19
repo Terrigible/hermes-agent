@@ -488,7 +488,7 @@ def warm_catalog(tmp_path, monkeypatch):
     cache = catalog._live_cache_path()
     cache.parent.mkdir(exist_ok=True)
     cache.write_bytes(payload(old))
-    download = Mock(return_value=payload("b" * 40))
+    download = Mock(return_value=json.loads(payload("b" * 40)))
     monkeypatch.setattr(catalog, "_download_live_catalog", download)
     return plugins, download
 

@@ -99,12 +99,20 @@ def safe_load(stream: str | bytes | IO[str] | IO[bytes]) -> Any:
 
 if __with_libyaml__:
     from ruamel.yaml import CSafeLoader
+    from ruamel.yaml.nodes import ScalarNode
 
     class _Yaml11SafeLoader(CSafeLoader):
         # CSafeLoader defaults to 1.2. Both scalar resolution (yes/no) and construction
         # (octal integers) must use the same 1.1 schema as YAML(typ="safe").
         processing_version = (1, 1)
         yaml_implicit_resolvers = _Yaml11Resolver().versioned_resolver
+
+        def construct_object(self, node: Any, deep: bool = False) -> Any:
+            # The resolver has already decoded ordinary strings, including escapes and
+            # folded text. Only this immutable scalar needs no constructor or alias table.
+            if node.ctag is self.DEFAULT_SCALAR_TAG and isinstance(node, ScalarNode):
+                return node.value
+            return super().construct_object(node, deep=deep)
 
 
 def safe_load_small_document(document: str) -> Any:
