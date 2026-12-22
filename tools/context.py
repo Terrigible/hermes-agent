@@ -87,6 +87,7 @@ _interrupt_reasons: dict[int, str] = {}
 # instead of killing it, so a mid-turn user message is not parked behind it.
 _yield_threads: set[int] = set()
 _lock = threading.Lock()
+_waiting: dict[int, list[threading.Condition]] = {}
 # Tool-worker tid a deadline worker acts for. ``run_bounded_sync`` runs its worker under
 # ``contextvars.copy_context()``, so a guard chain moved onto that worker still honours
 # ``/stop`` aimed at the tool thread that spawned it (``is_interrupted`` checks both).
@@ -111,6 +112,57 @@ def bound_call_abandoned(event: threading.Event) -> Generator[None]:
         call_abandoned.reset(token)
 
 
+def _tool_wait_targets() -> tuple[int, ...]:
+    tid = threading.get_ident()
+    owner = acting_for_tid.get()
+    return (tid, owner) if owner is not None and owner != tid else (tid,)
+
+
+class InterruptibleEvent(threading.Event):
+    """An event whose tool waits also react to the signals their caller handles."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._changed = threading.Condition(_lock)
+
+    def set(self) -> None:
+        super().set()
+        # Publishers can hold registry/session locks here. Never acquire those under _lock.
+        with self._changed:
+            self._changed.notify_all()
+
+    def wait_for_foreground(self, timeout: float, owner: int | None) -> bool:
+        """Only the submitting thread's yield is consumed by a foreground shell.
+        EOF wakes it once, even when the child keeps running with stdout closed.
+        """
+        targets = _tool_wait_targets()
+        if owner is not None and owner not in targets:
+            targets += (owner,)
+        self._wait_for_signals(timeout, targets, () if owner is None else (owner,))
+        if not self.is_set():
+            return False
+        self.clear()
+        return True
+
+    def _wait_for_signals(self, timeout: float, targets: tuple[int, ...], yields: tuple[int, ...]) -> None:
+        def ready() -> bool:
+            return (self.is_set() or any(t in _interrupted_threads for t in targets)
+                    or any(t in _yield_threads for t in yields))
+
+        # Register and check under the signal lock so a request between the
+        # tool's last check and this wait cannot be lost. Only the caller consumes it.
+        with self._changed:
+            for target in targets:
+                _waiting.setdefault(target, []).append(self._changed)
+            try:
+                self._changed.wait_for(ready, timeout)
+            finally:
+                for target in targets:
+                    _waiting[target].remove(self._changed)
+                    if not _waiting[target]:
+                        del _waiting[target]
+
+
 def set_interrupt(active: bool, thread_id: int | None = None, *, reason: str | None = None) -> None:
     """Set or clear the interrupt for *thread_id* (default: current thread); ``reason`` is
     an optional user-safe cause. Clearing also drops a pending yield request."""
@@ -123,7 +175,10 @@ def set_interrupt(active: bool, thread_id: int | None = None, *, reason: str | N
             _interrupt_reasons[tid] = reason
         else:
             _interrupt_reasons.pop(tid, None)
-        if not active:
+        if active:
+            for changed in _waiting.get(tid, ()):
+                changed.notify_all()
+        else:
             _yield_threads.discard(tid)
         _snapshot = set(_interrupted_threads) if _DEBUG_INTERRUPT else None
     if _DEBUG_INTERRUPT:
@@ -157,6 +212,8 @@ def request_yield(thread_id: int) -> None:
     The command itself is never killed; that is what ``set_interrupt`` is for."""
     with _lock:
         _yield_threads.add(thread_id)
+        for changed in _waiting.get(thread_id, ()):
+            changed.notify_all()
 
 
 def consume_yield(thread_id: int | None) -> bool:

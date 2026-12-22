@@ -31,7 +31,7 @@ from terminal_backends.environment_foreground import (
     _enter_foreground_spawn, _leave_foreground_spawn, _quiet_kill, _unregister_foreground_spawn,
 )
 from terminal_backends.environment_output import (
-    ProcessHandle, RawTextWatch, _finalize_wait_result, _new_output_collector, _start_drain_thread,
+    DrainStop, ProcessHandle, RawTextWatch, _finalize_wait_result, _new_output_collector, _start_drain_thread,
 )
 from terminal_backends.environment_session_env import (
     _SHELL_ENV_NAME_RE, _SNAP_TMP_SUFFIX, _cwd_fallback_marker, _cwd_marker, _pipe_marker, _snapshot_bootstrap_script, _split_cwd_marker,
@@ -543,7 +543,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         """
         if output is None:
             output = _new_output_collector(proc, bounded_capture)
-        drain_stop = threading.Event() if yield_handler is not None else None
+        drain_stop = DrainStop() if yield_handler is not None else None
         drain_thread = _start_drain_thread(proc, output, drain_stop)
         _now = time.monotonic()
         deadline = _now + timeout
@@ -579,7 +579,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     if handed is not None:
                         output.close_spill()
                         return handed
-                    drain_stop.clear()
+                    drain_stop = DrainStop()
                     drain_thread = _start_drain_thread(proc, output, drain_stop)
                 if time.monotonic() > deadline:
                     trace.timed_out()
@@ -591,7 +591,12 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     return {**self._finalize_wait_result(output, rendered, 124), "hermes_timed_out": True}
                 touch_activity_if_due(_activity_state, "terminal command running")
                 trace.heartbeat()
-                time.sleep(_poll_sleep)
+                if drain_stop is None:
+                    time.sleep(_poll_sleep)
+                elif drain_stop.drained.wait_for_foreground(_poll_sleep, watch_interrupt_tid):
+                    # EOF may precede waitpid. Don't spend a full backed-off tick on the race.
+                    _poll_sleep = 0.002
+                    continue
                 if _poll_sleep < 0.2 and time.monotonic() >= _fast_until:
                     _poll_sleep = min(_poll_sleep * 1.5, 0.2)
         except (KeyboardInterrupt, SystemExit):
