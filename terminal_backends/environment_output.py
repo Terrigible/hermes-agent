@@ -6,6 +6,7 @@ stdout drain thread used by ``BaseEnvironment._wait_for_process``.
 """
 
 import codecs
+import contextvars
 import os
 import re
 import secrets
@@ -628,7 +629,7 @@ def _drain_fd_select(proc, fd: int, output: _BoundedOutputCollector, decoder, st
         try:
             _drain_fd_waiter(proc, fd, waiter, output, decoder, stop)
         finally:
-            if wake >= 0:
+            if stop is not None and wake >= 0:
                 stop.disarm(wake)
     finally:
         waiter.close()
@@ -720,6 +721,6 @@ def _start_drain_thread(
             if stop is not None:
                 stop.drained.set()
 
-    thread = threading.Thread(target=drain, daemon=True)
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(drain,), daemon=True)
     thread.start()
     return thread

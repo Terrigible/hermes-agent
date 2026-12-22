@@ -569,6 +569,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
                             "hermes_interrupted": True}
                 if yield_handler is not None and consume_yield(watch_interrupt_tid):
+                    assert drain_stop is not None
                     drain_stop.set()
                     drain_thread.join(timeout=1)
                     try:
