@@ -450,3 +450,86 @@ class TestSanitizeTaskIdForPath:
         assert len(out_a) <= _SANDBOX_DIR_MAX_LEN
         assert ":" not in out_a
         assert out_a != out_b
+
+
+@pytest.mark.platforms("posix")
+def test_steer_wakes_an_idle_reader_again_after_failed_adoption(monkeypatch):
+    """Make the selector's idle tick outlast the handoff. Both readers must
+    relinquish the live pipe before the handler gets it, even after a retry."""
+    import threading
+    from terminal_backends import fd_wait
+    from tools import context
+
+    owner = threading.get_ident()
+    ready = []
+    handoffs = []
+    wait = fd_wait.FdWaiter.wait
+
+    def idle(reader, timeout):
+        context.request_yield(owner)
+        woke = wait(reader, 8)
+        ready.append(woke)
+        return woke
+
+    def adopt(proc, output, held):
+        handoffs.append(ready.copy())
+        if len(handoffs) == 2:
+            return {"returncode": None, "output": output}
+
+    monkeypatch.setattr(fd_wait.FdWaiter, "wait", idle)
+    read_fd, writer = os.pipe()
+    with os.fdopen(read_fd, "rb") as stream:
+        proc = MagicMock(stdout=stream, poll=lambda: None)
+        try:
+            result = _TestableEnv()._wait_for_process(
+                proc, timeout=6, watch_interrupt_tid=owner, yield_handler=adopt)
+            assert result["returncode"] is None
+            assert handoffs == [[True], [True, True]]
+        finally:
+            context.set_interrupt(False)
+            os.close(writer)
+
+
+@pytest.mark.parametrize("signal", ["stop", "yield"])
+def test_foreground_signal_between_check_and_sleep_is_not_parked(monkeypatch, signal):
+    """A request that precedes registration must already satisfy the wait."""
+    import threading
+    from tools import context
+
+    owner = threading.get_ident()
+    drained = context.InterruptibleEvent()
+    if signal == "stop":
+        context.set_interrupt(True, owner)
+    else:
+        context.request_yield(owner)
+    try:
+        # Don't rely on wall time to tell a wake from a poll tick.
+        monkeypatch.setattr(drained._changed, "wait", lambda *_: pytest.fail("slept through signal"))
+        assert not drained.wait_for_foreground(10, owner)
+        assert context.is_interrupted() or context.consume_yield(owner)
+    finally:
+        context.set_interrupt(False)
+
+
+def test_drain_eof_only_wakes_once_and_ignores_an_unhandled_yield(monkeypatch):
+    import threading
+    from tools import context
+
+    drained = context.InterruptibleEvent()
+    drained.set()
+    owner = threading.get_ident()
+    context.request_yield(owner)
+    class Parked(Exception):
+        pass
+
+    def park(timeout):
+        raise Parked
+
+    try:
+        monkeypatch.setattr(drained._changed, "wait", park)
+        assert drained.wait_for_foreground(1, None)
+        with pytest.raises(Parked):
+            drained.wait_for_foreground(1, None)
+        assert context.consume_yield(owner)
+    finally:
+        context.set_interrupt(False)
