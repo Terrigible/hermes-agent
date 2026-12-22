@@ -35,6 +35,12 @@ from tools.skills_hub_skillssh import SkillsShSource
 from tools.skills_hub_sources import BrowseShSource, LobeHubSource, UrlSource, WellKnownSkillSource
 from utils import atomic_json_write, atomic_write_bytes, read_json_or_empty
 
+# The OpenAI SDK's native JSON parser is normally preloaded by agent.jiter_preload.
+try:
+    import jiter
+except (ImportError, OSError):
+    jiter = None
+
 # Log-record parity with the origin module.
 logger = logging.getLogger("tools.skills_hub")
 
@@ -113,22 +119,34 @@ def _write_confirmed(path: Path, url: str, etag: str, digest: str) -> bool:
     return True
 
 
+_OPTIONAL_STRING = (str, type(None))
+
+
 def _valid_catalog_entry(entry: object) -> bool:
     if not isinstance(entry, dict):
         return False
     name = entry.get("name")
     if not isinstance(name, str) or not name.strip():
         return False
-    for field in ("identifier", "description", "source", "trust_level"):
-        if field in entry and not isinstance(entry[field], str):
-            return False
-    for field in ("repo", "path", "resolved_github_id"):
-        if entry.get(field) is not None and not isinstance(entry[field], str):
-            return False
+    if not (isinstance(entry.get("identifier", ""), str)
+            and isinstance(entry.get("description", ""), str)
+            and isinstance(entry.get("source", ""), str)
+            and isinstance(entry.get("trust_level", ""), str)
+            and isinstance(entry.get("repo"), _OPTIONAL_STRING)
+            and isinstance(entry.get("path"), _OPTIONAL_STRING)
+            and isinstance(entry.get("resolved_github_id"), _OPTIONAL_STRING)):
+        return False
     if "extra" in entry and not isinstance(entry["extra"], dict):
         return False
-    tags = entry.get("tags", [])
-    return isinstance(tags, list) and all(isinstance(tag, str) for tag in tags)
+    if "tags" not in entry:
+        return True
+    tags = entry["tags"]
+    if not isinstance(tags, list):
+        return False
+    for tag in tags:
+        if not isinstance(tag, str):
+            return False
+    return True
 
 
 def _as_catalog(data: object) -> Optional[dict]:
@@ -150,6 +168,15 @@ def _as_catalog(data: object) -> Optional[dict]:
     return {**data, "skills": valid, "skill_count": len(valid)}
 
 
+def _decode_catalog(body: bytes) -> object:
+    # Cache keys only: descriptions and identifiers are mostly unique. The standard
+    # decoder also accepts legacy BOM-prefixed files and escaped lone surrogates.
+    if jiter is not None:
+        with suppress(ValueError):
+            return jiter.from_json(body, cache_mode="keys")
+    return json.loads(body)
+
+
 def _read_disk_copy(path: Path, *, allow_stale: bool) -> _DiskCopy | None:
     try:
         mtime = path.stat().st_mtime
@@ -160,7 +187,7 @@ def _read_disk_copy(path: Path, *, allow_stale: bool) -> _DiskCopy | None:
             if not allow_stale and (not validator or time.time() - validator.at > HERMES_INDEX_TTL):
                 return None
         body = path.read_bytes()
-        data = _as_catalog(json.loads(body))
+        data = _as_catalog(_decode_catalog(body))
     except (OSError, ValueError):
         return None
     if data is None:
@@ -254,8 +281,12 @@ def _refresh_catalog(paths: tuple[Path, ...]) -> Optional[dict]:
     outcome = _fetch_hermes_index(validator)
     if isinstance(outcome, _Unchanged) and validator and cached:
         confirmed = _write_confirmed(cached.path, validator.url, validator.etag, validator.sha256)
-        if confirmed and cached.path == paths[0]:
-            _prune_legacy_catalogs(cached.path, refreshed=True)
+        if cached.path == paths[0]:
+            if confirmed:
+                _prune_legacy_catalogs(cached.path, refreshed=True)
+            elif len(paths) > 1:
+                # The shared volume may be read-only. Keep the next lookup off the network.
+                _store_catalog(paths[1:], _Changed(cached.body, validator.etag, validator.url))
         return cached.body
     if not isinstance(outcome, _Changed):
         # A single lookup exhausting its budget is not a shared network failure.
@@ -263,13 +294,18 @@ def _refresh_catalog(paths: tuple[Path, ...]) -> Optional[dict]:
         # Keep the catalog's mtime intact: an offline result must not restart its six-hour TTL.
         _write_catalog_cache(failures, b"true")
         return cached.body if cached else None
+    if _store_catalog(paths, outcome) == paths[0]:
+        _prune_legacy_catalogs(paths[0], refreshed=True)
+    return outcome.body
+
+
+def _store_catalog(paths: tuple[Path, ...], outcome: _Changed) -> Path | None:
+    # Hash the same bytes we publish, even when a confirmed fallback is re-encoded locally.
     body = json.dumps(outcome.body, separators=(",", ":")).encode()
     written = _write_catalog_cache(paths, body)
     if written is not None:
         _write_confirmed(written, outcome.url, outcome.etag, hashlib.sha256(body).hexdigest())
-        if written == paths[0]:
-            _prune_legacy_catalogs(paths[0], refreshed=True)
-    return outcome.body
+    return written
 
 
 def _load_hermes_index() -> Optional[dict]:
@@ -548,54 +584,60 @@ def _search_one_source(
         return []
 
 
+_SourceBatch = list[tuple[int, SkillSource]]
+
+
 def _select_active_sources(
     sources: list[SkillSource], source_filter: str,
-) -> tuple[list[SkillSource], list[SkillSource]]:
+) -> tuple[_SourceBatch, _SourceBatch]:
     """Split immediately searchable sources from registries covered by the index, without I/O."""
     if unsearched_registry(source_filter):
         return [], []
+    ordered = list(enumerate(sources))
     if source_filter != "all" and not _provider_filter_of(source_filter):
-        return [src for src in sources if src.source_id() in (source_filter, "official")], []
+        return [(i, src) for i, src in ordered if src.source_id() in (source_filter, "official")], []
     if not any(src.source_id() == "hermes-index" for src in sources):
-        return sources, []
-    active = [src for src in sources if src.source_id() not in API_SOURCE_IDS]
-    deferred = [src for src in sources if src.source_id() in API_SOURCE_IDS]
+        return ordered, []
+    active = [(i, src) for i, src in ordered if src.source_id() not in API_SOURCE_IDS]
+    deferred = [(i, src) for i, src in ordered if src.source_id() in API_SOURCE_IDS]
     return active, deferred
 
 
 def _fan_out(
-    active: list[SkillSource], deferred: list[SkillSource], query: str,
+    active: _SourceBatch, deferred: _SourceBatch, query: str,
     per_source_limits: dict[str, int], provider_filter: str, deadline: float,
     on_source_done: Optional[Any], all_results: list[SkillMeta], source_counts: dict[str, int],
     timed_out_ids: list[str],
-) -> list[SkillSource]:
+) -> _SourceBatch:
     """Collect results until the deadline and return registries eligible for an index-miss retry."""
     if not active or time.monotonic() >= deadline:
-        timed_out_ids.extend(src.source_id() for src in active)
+        timed_out_ids.extend(src.source_id() for _, src in active)
         return []
     # A context manager would join slow workers at shutdown and defeat the deadline.
     pool = DaemonThreadPoolExecutor(max_workers=min(len(active) + len(deferred), 8))
     pending = {}
-    finished = {}
+    # A deferred registry retains its configured priority on an unavailable index.
+    # Progress still follows completion order.
+    batches: dict[int, list[SkillMeta]] = {}
 
-    def submit(batch: list[SkillSource]) -> None:
-        for src in batch:
+    def submit(batch: _SourceBatch) -> None:
+        for position, src in batch:
             sid = src.source_id()
             limit = per_source_limits.get(sid, 50)
             future = pool.submit(_search_one_source, src, query, limit, provider_filter)
-            pending[future] = sid
-            finished[future] = []
+            pending[future] = (sid, position)
 
     try:
         submit(active)
         while pending:
             done, _ = wait(pending, timeout=deadline - time.monotonic(), return_when=FIRST_COMPLETED)
             if not done:
-                timed_out_ids.extend(pending.values())
-                logger.debug("Skills browse timed out waiting for: %s", ", ".join(pending.values()))
+                late = [sid for sid, _ in pending.values()]
+                timed_out_ids.extend(late)
+                logger.debug("Skills browse timed out waiting for: %s", ", ".join(late))
                 break
             for future in done:
-                sid = pending.pop(future)
+                sid, position = pending.pop(future)
                 results = future.result()
                 if results is None:
                     # Offline or invalid index: start the full registry search
@@ -605,14 +647,14 @@ def _fan_out(
                         deferred = []
                     results = []
                 source_counts[sid] = len(results)
-                finished[future] = results
+                batches[position] = results
                 if on_source_done:
                     with suppress(Exception):
                         on_source_done(sid, len(results))
     finally:
-        for results in finished.values():
-            all_results.extend(results)
         pool.shutdown(wait=False, cancel_futures=True)
+    for position in sorted(batches):
+        all_results.extend(batches[position])
     return deferred
 
 
@@ -649,7 +691,7 @@ def parallel_search_sources(
     # index has no count, and these registries carry no provider metadata.
     if (skipped and query.strip() and not provider_filter
             and source_counts.get("hermes-index") == 0 and time.monotonic() < deadline):
-        fallback = [src for src in skipped if src.source_id() in _INDEX_MISS_FALLBACK_IDS]
+        fallback = [(i, src) for i, src in skipped if src.source_id() in _INDEX_MISS_FALLBACK_IDS]
         fallback_deadline = min(deadline, time.monotonic() + _INDEX_MISS_FALLBACK_BUDGET)
         _fan_out(fallback, [], query, per_source_limits, provider_filter, fallback_deadline,
                  on_source_done, all_results, source_counts, timed_out_ids)

@@ -1,5 +1,6 @@
 """Public catalog reuse across the profiles of one Hermes installation."""
 
+import hashlib
 import json
 import os
 import subprocess
@@ -97,6 +98,36 @@ def test_failed_cache_write_preserves_offline_copy(tmp_path, monkeypatch):
     assert legacy.is_file()
 
 
+def test_read_only_shared_confirmation_is_reused_locally(tmp_path, monkeypatch):
+    profile = tmp_path / "profiles" / "work"
+    profile.mkdir(parents=True)
+    catalog = {"skills": [{"name": "public"}]}
+    fetch = Mock(return_value=httpx.Response(200, json=catalog, headers={"ETag": '"v1"'}))
+    monkeypatch.setattr(skills_hub_http, "_skills_hub_http_get", fetch)
+    with bind_profile_scope(profile):
+        assert _load_hermes_index() == catalog
+        shared = skills_hub_search._hermes_index_cache_file()
+        local = profile / shared.relative_to(tmp_path)
+        original = skills_hub_search.atomic_json_write
+
+        def write_local_only(path, *args, **kwargs):
+            if path.parent == shared.parent:
+                raise PermissionError("read-only shared cache")
+            original(path, *args, **kwargs)
+
+        monkeypatch.setattr(skills_hub_search, "atomic_json_write", write_local_only)
+        fetch.return_value = httpx.Response(304)
+        now = time.time() + skills_hub_search.HERMES_INDEX_TTL + 1
+        monkeypatch.setattr(time, "time", lambda: now)
+        assert _load_hermes_index() == catalog
+        assert _load_hermes_index() == catalog
+    assert fetch.call_count == 2
+    assert fetch.call_args.kwargs["headers"]["If-None-Match"] == '"v1"'
+    confirmation = json.loads(local.with_suffix(".confirmed.json").read_bytes())
+    assert confirmation["sha256"] == hashlib.sha256(local.read_bytes()).hexdigest()
+    assert confirmation["etag"] == '"v1"'
+
+
 @pytest.mark.parametrize("stale_shared", [False, True])
 def test_unwritable_shared_cache_reuses_local_download(tmp_path, monkeypatch, stale_shared):
     profile = tmp_path / "profiles" / "work"
@@ -142,6 +173,55 @@ def test_mixed_catalog_keeps_usable_entries_and_corrects_count(tmp_path, monkeyp
     fetch.assert_called_once()
     shared = tmp_path / "skills" / ".hub" / "index-cache" / "hermes-index.json"
     assert json.loads(shared.read_text())["skills"] == [row]
+
+
+@pytest.mark.parametrize("field", ["identifier", "description", "source", "trust_level", "extra", "tags"])
+def test_cached_catalog_distinguishes_missing_and_nullable_fields(tmp_path, field):
+    kept = {"name": "東京", "repo": None, "path": None, "resolved_github_id": None}
+    data = {"skills": [kept, {"name": "bad", field: None}]}
+    with bind_profile_scope(tmp_path):
+        shared = skills_hub_search._hermes_index_cache_file()
+        shared.parent.mkdir(parents=True)
+        shared.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        assert _load_hermes_index() == {"skills": [kept], "skill_count": 1}
+
+
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+def test_legacy_encoded_catalog_still_loads_offline(tmp_path, monkeypatch, encoding):
+    data = {"skills": [{"name": "café", "tags": ["🎨"]}]}
+    fetch = Mock(side_effect=AssertionError("fresh catalog triggered a request"))
+    monkeypatch.setattr(skills_hub_http, "_skills_hub_http_get", fetch)
+    with bind_profile_scope(tmp_path):
+        shared = skills_hub_search._hermes_index_cache_file()
+        shared.parent.mkdir(parents=True)
+        shared.write_text(json.dumps(data, ensure_ascii=False), encoding=encoding)
+        assert _load_hermes_index() == data
+
+
+def test_cached_search_ranks_late_matches_before_limiting_and_preserves_ties(tmp_path):
+    rows = [
+        {"name": "other", "description": "Web", "tags": ["Server", "tools"]},
+        {"name": "cobweb"},
+        {"name": "my web app"},
+        {"name": "builder", "extra": {"provider": "Web Studio"}},
+        {"name": "browser", "extra": {"provider": "WEB"}},
+        {"name": "web-1"},
+        {"name": "web-2"},
+        {"name": "web-3"},
+        {"name": "Web"},
+    ]
+    with bind_profile_scope(tmp_path):
+        shared = skills_hub_search._hermes_index_cache_file()
+        shared.parent.mkdir(parents=True)
+        shared.write_text(json.dumps({"skills": rows}))
+        index = HermesIndexSource(GitHubAuth())
+        assert [hit.name for hit in index.search("WEB", limit=3)] == ["Web", "web-1", "web-2"]
+        assert [hit.name for hit in index.search("web")] == [
+            "Web", "web-1", "web-2", "web-3", "browser", "my web app", "builder", "cobweb", "other",
+        ]
+        assert [hit.name for hit in index.search("web server")] == ["other"]
+        assert [hit.name for hit in index.search("web", limit=1, provider_filter="web")] == ["browser"]
+        assert [hit.name for hit in index.search("", limit=1, provider_filter="web")] == ["browser"]
 
 
 def test_boolean_skill_count_is_corrected(tmp_path, monkeypatch):
@@ -283,6 +363,30 @@ with patch("tools.skills_hub_http._skills_hub_http_get", side_effect=AssertionEr
         assert _load_hermes_index() == {"skills": [{"name": "updated"}]}
 
 
+def test_search_reports_fast_source_first_but_merges_in_priority_order():
+    first, second = Mock(), Mock()
+    first.source_id.return_value = "first"
+    second.source_id.return_value = "second"
+    preferred, other = Mock(source="first"), Mock(source="second")
+    second.search.return_value = [other]
+    reported = threading.Event()
+    progress = []
+
+    def wait_for_second(*args, **kwargs):
+        assert reported.wait(5)
+        return [preferred]
+
+    def on_done(source_id, count):
+        progress.append((source_id, count))
+        reported.set()
+
+    first.search.side_effect = wait_for_second
+    results, _, timed_out = parallel_search_sources([first, second], query="web", on_source_done=on_done)
+    assert not timed_out
+    assert progress == [("second", 1), ("first", 1)]
+    assert results == [preferred, other]
+
+
 def test_search_deadline_includes_catalog_load_and_keeps_fast_results(monkeypatch):
     started, release = threading.Event(), threading.Event()
 
@@ -323,10 +427,13 @@ def test_unavailable_catalog_still_searches_registries_once(monkeypatch, query):
     github.search.return_value = []
     registry.source_id.return_value = "lobehub"
     registry.search.return_value = [Mock(name="direct", source="lobehub")]
+    independent = Mock()
+    independent.source_id.return_value = "browse-sh"
+    independent.search.return_value = [Mock(name="site", source="browse-sh")]
 
-    results, counts, timed_out = parallel_search_sources([index, github, registry], query=query)
-    assert results == registry.search.return_value
-    assert counts == {"hermes-index": 0, "github": 0, "lobehub": 1}
+    results, counts, timed_out = parallel_search_sources([index, github, registry, independent], query=query)
+    assert results == registry.search.return_value + independent.search.return_value
+    assert counts == {"hermes-index": 0, "github": 0, "lobehub": 1, "browse-sh": 1}
     assert not timed_out
     github.search.assert_called_once()
     registry.search.assert_called_once()
