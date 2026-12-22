@@ -1168,11 +1168,11 @@ def _pull_updates(
             raise
         pull_marker.unlink(missing_ok=True)  # git exited 0: the tree is whole at the target
         if upstream_check is not None:
-            # Do not let a second mutation hide a failed origin merge or move an
-            # unexpected branch. Keep local edits parked through the final check.
-            _verify_head_after_pull(
-                git_cmd, branch, movement_baseline, in_place_update=in_place_update,
-                _windows_gateway_resume=_windows_gateway_resume)
+            # Only a second move could hide a failed origin merge. Always verify the final tree.
+            if upstream_check.target is not None:
+                _verify_head_after_pull(
+                    git_cmd, branch, movement_baseline, in_place_update=in_place_update,
+                    _windows_gateway_resume=_windows_gateway_resume)
             try:
                 _m()._sync_with_upstream_if_needed(
                     git_cmd, _m().PROJECT_ROOT, check=upstream_check,

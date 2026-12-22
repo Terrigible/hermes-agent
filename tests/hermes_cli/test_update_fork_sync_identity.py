@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from hermes_cli.update_cmd_git import UpstreamTargetBroken, _sync_with_upstream_if_needed
+from hermes_cli.update_cmd_git import UpstreamTargetBroken, _push_synced_fork, _sync_with_upstream_if_needed
 
 
 def _env(home: Path) -> dict:
@@ -53,7 +53,6 @@ def test_a_local_branch_named_upstream_main_never_changes_what_the_sync_counts_o
     _git(clone, "branch", "upstream/main", commits[1])
 
     from hermes_cli import update_cmd_commit
-    from hermes_cli.update_cmd_git import _push_synced_fork
 
     real_arm = update_cmd_commit.arm_tree_move
     armed = []
@@ -95,6 +94,18 @@ def _fork_behind_upstream(tmp_path, monkeypatch):
     _git(tmp_path, "clone", "-q", str(origin), str(clone))
     _git(clone, "remote", "add", "upstream", str(upstream))
     return clone, commits
+
+
+def test_a_validated_sync_can_create_main_on_an_empty_fork(tmp_path, monkeypatch):
+    clone, commits = _fork_behind_upstream(tmp_path, monkeypatch)
+    origin = tmp_path / "origin.git"
+    _git(clone, "fetch", "-q", "upstream")
+    _git(clone, "merge", "--ff-only", commits[2])
+    _git(origin, "update-ref", "-d", "refs/heads/main")
+    _git(clone, "update-ref", "-d", "refs/remotes/origin/main")
+
+    _push_synced_fork(["git"], clone)
+    assert _git(origin, "rev-parse", "refs/heads/main") == commits[2]
 
 
 def test_an_upstream_sync_whose_marker_cannot_be_written_never_moves_the_tree(tmp_path, monkeypatch):

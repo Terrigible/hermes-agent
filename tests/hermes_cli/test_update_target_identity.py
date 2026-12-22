@@ -13,7 +13,7 @@ import urllib.request
 
 import pytest
 
-from hermes_cli import main as cli_main, update_cmd, update_cmd_posix_pause, update_custody, update_receipt
+from hermes_cli import main as cli_main, update_cmd, update_cmd_commit, update_cmd_posix_pause, update_custody, update_receipt
 from hermes_cli.update_inventory import UpdatePlan
 from hermes_cli.update_cmd import _sync_with_upstream_if_needed
 
@@ -109,28 +109,34 @@ def test_fork_comparison_finishes_before_gateway_pause(update_tree, monkeypatch,
 
     events = []
     run_git = update_custody.run_git
-    count = update_cmd._count_commits_between
+    preflight = update_cmd_commit.target_syntax_error
 
     def observe_git(cmd, args, **kwargs):
         if args[:2] == ['fetch', 'upstream']:
             events.append('fetch')
-        return run_git(cmd, args, **kwargs)
-
-    def compare(*args):
-        result = count(*args)
-        if 'refs/remotes/origin/main' in args:
+        result = run_git(cmd, args, **kwargs)
+        if args[0] == 'rev-list' and any('refs/remotes/origin/main' in arg for arg in args):
             events.append('compare')
         return result
 
+    def observe_preflight(cmd, root, target, paths):
+        result = preflight(cmd, root, target, paths)
+        if target == t.newer:
+            events.append('preflight')
+        return result
+
     monkeypatch.setattr(update_custody, 'run_git', observe_git)
-    monkeypatch.setattr(update_cmd, '_count_commits_between', compare)
-    monkeypatch.setattr(update_cmd_posix_pause, 'pause_at_commit_point', lambda: events.append('pause'))
+    monkeypatch.setattr(update_cmd_commit, 'target_syntax_error', observe_preflight)
+    monkeypatch.setattr(update_cmd_posix_pause, '_pause', lambda token: events.append('pause'))
     cli_main.cmd_update(t.args)
     assert events.count('fetch') == 1
     assert events.index('fetch') < events.index('pause')
     if case != 'unavailable':
         assert events.index('compare') < events.index('pause')
         assert 'compare' not in events[events.index('pause'):]
+    if case in {'switch-branch', 'upstream-only'}:
+        assert events.count('preflight') == 1
+        assert events.index('preflight') < events.index('pause')
     assert git(t.clone, 'rev-parse', 'HEAD') == t.newer
     assert t.requests[0]['expected_sha'] == t.newer
 
