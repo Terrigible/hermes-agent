@@ -318,3 +318,26 @@ def test_settlement_keeps_a_success_published_after_its_snapshot(registry, env, 
     assert _completions(registry) == [success]
     assert _receipt(session) == success
     assert settled == 0
+
+
+def test_terminal_cleanup_does_not_load_unused_file_tools(tmp_path):
+    """Terminal-only tasks have no file state, but a standalone ledger can predate the tools."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = """
+import sys
+from terminal_backends.lifecycle import cleanup_vm
+cleanup_vm("unused")
+assert "tools.builtin.files.tool" not in sys.modules
+
+from tools.builtin.files.state import get_ledger
+ledger = get_ledger()
+ledger.record_read("reader", sys.argv[1], mtime=1.0)
+assert ledger.known_reads("reader")
+cleanup_vm("reader")
+assert not ledger.known_reads("reader")
+"""
+    subprocess.run([sys.executable, "-c", code, str(tmp_path / "sample")], check=True,
+                   cwd=Path(__file__).resolve().parents[2])
