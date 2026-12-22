@@ -159,12 +159,12 @@ def test_update_and_upstream_network_calls_disable_terminal_prompts(monkeypatch,
     monkeypatch.setenv("GIT_CONFIG_VALUE_0", "fixture-helper")
     monkeypatch.setattr(update_cmd, "_has_upstream_remote", lambda *a: True)
     upstream = "c" * 40
-    monkeypatch.setattr(update_cmd, "_count_commits_between",
-                        lambda git, cwd, base, head: 2 if head == upstream else 0)
     calls = []
 
     def run(cmd, **kwargs):
         calls.append((cmd[1:], kwargs))
+        if "rev-list" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "0\t2\n", "")
         return subprocess.CompletedProcess(cmd, 0, upstream if "rev-parse" in cmd else "", "")
 
     monkeypatch.setattr(subprocess, "run", run)

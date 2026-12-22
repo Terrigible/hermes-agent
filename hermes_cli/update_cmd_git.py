@@ -753,6 +753,7 @@ class _UpstreamCheck:
 
     checked: bool
     target: str | None = None
+    syntax_error: tuple[str, str] | None = None
 
 
 def _check_upstream(git_cmd: list[str], cwd: Path, *, assume_yes: bool, input_fn) -> _UpstreamCheck:
@@ -760,7 +761,8 @@ def _check_upstream(git_cmd: list[str], cwd: Path, *, assume_yes: bool, input_fn
 
     Fetch only upstream/main. A bare fetch drags in thousands of auto-generated branches (#97052).
     """
-    from hermes_cli.update_cmd import _count_commits_between, _has_upstream_remote, _no_prompt_git_kwargs, _should_skip_upstream_prompt
+    from hermes_cli import update_cmd_commit as _commit
+    from hermes_cli.update_cmd import _UPDATE_CRITICAL_FILES, _has_upstream_remote, _no_prompt_git_kwargs, _should_skip_upstream_prompt
     from hermes_cli.update_cmd_check import tracking_refspec
     from hermes_cli.update_custody import run_git
     if not _has_upstream_remote(git_cmd, cwd) and (
@@ -776,11 +778,14 @@ def _check_upstream(git_cmd: list[str], cwd: Path, *, assume_yes: bool, input_fn
     # One commit for the whole sync (m2): the short `upstream/main` also names a local branch of
     # that name, so the count and the merge could each see a different commit.
     upstream = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/upstream/main^{commit}"], cwd)
-    origin_ahead = _count_commits_between(git_cmd, cwd, upstream, "refs/remotes/origin/main") if upstream else -1
-    upstream_ahead = _count_commits_between(git_cmd, cwd, "refs/remotes/origin/main", upstream) if upstream else -1
-    if origin_ahead < 0 or upstream_ahead < 0:
+    # One walk counts both sides against the same origin tip.
+    counts = _git_stdout(git_cmd, ["rev-list", "--left-right", "--count",
+                                   f"refs/remotes/origin/main...{upstream}"], cwd) if upstream else None
+    sides = (counts or "").split()
+    if not upstream or len(sides) != 2 or not all(side.isdecimal() for side in sides):
         print("  ✗ Could not compare branches. Skipping upstream sync.")
         return _UpstreamCheck(checked=False)
+    origin_ahead, upstream_ahead = map(int, sides)
     if origin_ahead > 0:
         print(
             f"\nℹ Your fork has {origin_ahead} commit(s) not on upstream.\n"
@@ -792,7 +797,10 @@ def _check_upstream(git_cmd: list[str], cwd: Path, *, assume_yes: bool, input_fn
         print("  ✓ Fork is up to date with upstream")
         return _UpstreamCheck(checked=True)
     print(f"\n→ Fork is {upstream_ahead} commit(s) behind upstream")
-    return _UpstreamCheck(checked=True, target=upstream)
+    # A blobless clone may go back to the network for startup files. Judge the pinned object
+    # before the first pause, but report a refusal at the original rollback boundary.
+    broken = _commit.target_syntax_error(git_cmd, cwd, upstream, _UPDATE_CRITICAL_FILES)
+    return _UpstreamCheck(checked=True, target=upstream, syntax_error=broken)
 
 
 def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: bool = False, input_fn=None,
@@ -820,12 +828,8 @@ def _sync_with_upstream_if_needed(git_cmd: list[str], cwd: Path, *, assume_yes: 
         print("  ✗ Could not resolve HEAD. Skipping upstream sync.")
         return False
     target = upstream  # the counted commit is the marker's target and the merge's (m2)
-    # Judged BEFORE the move, like the origin target's preflight: the marker goes on git's exit 0,
-    # so a broken target must never land on the strength of the caller's later guard (review G1).
-    from hermes_cli.update_cmd import _UPDATE_CRITICAL_FILES
-    if broken := _commit.target_syntax_error(git_cmd, cwd, target, _UPDATE_CRITICAL_FILES):
-        raise UpstreamTargetBroken(target, *broken)
-    assert target is not None  # guarded by upstream_ahead < 0 return above
+    if check.syntax_error is not None:
+        raise UpstreamTargetBroken(target, *check.syntax_error)
     _check_upstream_target_compat(git_cmd, cwd, target)
     refused = _commit.arm_commit_point(git_cmd, cwd, _commit.debt_sha_for_move(pre, target), pre=pre,
                                        target=target, stash=None)
@@ -868,11 +872,22 @@ def _push_synced_fork(git_cmd: list[str], cwd: Path) -> None:
     origin/main, i.e. this run (or an earlier one whose push failed) fast-forwarded main from
     upstream.
     """
-    head = _git_stdout(git_cmd, ["rev-parse", "HEAD"], cwd)
-    # Full ref names: a local branch called upstream/main or origin/main must not answer (m2).
-    upstream = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/upstream/main^{commit}"], cwd)
-    origin = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", "refs/remotes/origin/main^{commit}"], cwd)
-    if not head or head != upstream or head == origin:
+    from hermes_cli._early_recovery import is_object_id
+
+    # Read live tracking refs after validation. A prior failed push can still be owed.
+    upstream_ref = "refs/remotes/upstream/main^{commit}"
+    origin_ref = "refs/remotes/origin/main^{commit}"
+    tips = (_git_stdout(git_cmd, ["rev-parse", "HEAD", upstream_ref, origin_ref], cwd) or "").splitlines()
+    if len(tips) == 3 and all(map(is_object_id, tips)):
+        head, upstream, origin = tips
+    else:
+        # A missing origin ref must still allow the first push to a new fork.
+        head = _git_stdout(git_cmd, ["rev-parse", "HEAD"], cwd)
+        upstream = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", upstream_ref], cwd)
+        if not head or head != upstream:
+            return
+        origin = _git_stdout(git_cmd, ["rev-parse", "-q", "--verify", origin_ref], cwd)
+    if head != upstream or head == origin:
         return
     # Never force-push a stale local main when HEAD stayed detached (e.g. behind incompatible main).
     if _git_stdout(git_cmd, ["symbolic-ref", "-q", "HEAD"], cwd) != "refs/heads/main":

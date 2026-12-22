@@ -46,6 +46,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from agent.deadline import poll_until
+from hermes_cli import update_cmd_commit
 
 _DISCOVERED: ContextVar[list[dict] | None] = ContextVar("_pause_discovered", default=None)
 _UNPAUSABLE_ISOLATED: ContextVar[list[dict] | None] = ContextVar("_pause_unpausable_isolated", default=None)
@@ -811,6 +812,8 @@ def pause_at_commit_point(*, listener_only: bool = False) -> str | None:
     if token is None:
         return None
     if "posix_pause_verdict" not in token:
+        # Load the old tree's modules while gateways can still serve requests.
+        update_cmd_commit.load_post_move_modules()
         token["posix_pause_verdict"] = _pause(token, listener_only=True) if listener_only else _pause(token)
     for entry in token.get("unmapped") or []:
         if entry.get("argv") and entry["home"] not in _REPLAY_ENVS:
