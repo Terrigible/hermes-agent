@@ -86,6 +86,8 @@ def world(client, tmp_path, monkeypatch):
                                           description="d", maintainer="t", tier=state["tier"])]
 
     monkeypatch.setattr(pc_cat, "load_catalog", lambda catalog_dir=None: _entries())
+    monkeypatch.setattr(pc_cat, "get_catalog_entry",
+                        lambda name: next((e for e in pc_cat.load_catalog() if e.name == name), None))
     monkeypatch.setattr(pc_cat, "fetch_live_catalog", lambda **_: None)  # in-tree only, no network
     # ...and that shipped catalog is the newer one: its pin moves after the install, as `hermes update` moves it.
     monkeypatch.setattr(pc_cat, "in_tree_catalog_time", lambda: time.time() + 60)
@@ -993,3 +995,22 @@ def test_skipped_example_warning_names_the_entry_verbatim(tmp_path):
     pc._copy_example_files(tmp_path, console)
 
     assert "Skipped [bold]:rocket:cfg.yaml.example: [bold]:rocket:cfg.yaml or its example" in console.export_text()
+
+
+def test_removal_gate_reads_once_per_decision_and_checks_again_after_clone(monkeypatch):
+    reads = []
+
+    def resolve():
+        reads.append(True)
+        if len(reads) == 1:
+            return []
+        return [pc_cat.RemovedEntry("second"), pc_cat.RemovedEntry("first", reason="recalled", date="2026-11-01")]
+
+    monkeypatch.setattr(cat, "resolved_removed_entries", resolve)
+    cat.raise_if_removed("", "")
+    assert not reads
+    cat.raise_if_removed("first", "second")
+    with pytest.raises(pc.PluginOperationError, match=r"'first'.*recalled \(removed 2026-11-01\)") as exc:
+        cat.raise_if_removed("first", "second")
+    assert exc.value.failure_class == "removed_from_catalog"
+    assert len(reads) == 2

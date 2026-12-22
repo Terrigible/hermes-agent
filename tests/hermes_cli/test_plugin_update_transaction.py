@@ -65,6 +65,8 @@ def installed(admission_env, monkeypatch, request):
     # The shipped catalog is the newer one: its pin moves after the install, as `hermes update` moves it.
     monkeypatch.setattr(plugin_catalog, "in_tree_catalog_time", lambda: time.time() + 60)
     monkeypatch.setattr(plugin_catalog, "load_catalog", lambda catalog_dir=None: [entry()])
+    monkeypatch.setattr(plugin_catalog, "get_catalog_entry",
+                        lambda name: next((e for e in plugin_catalog.load_catalog() if e.name == name), None))
     monkeypatch.setattr(plugin_catalog, "load_removed_list", lambda catalog_dir=None: [])
     monkeypatch.setattr(plugins_cmd, "_scan_on_install_enabled", lambda: False)
     if catalog:

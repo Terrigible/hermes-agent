@@ -22,9 +22,8 @@ from typing import Any, Dict, List, NamedTuple, Optional
 
 from hermes_cli.plugin_catalog import (
     CATALOG_TIERS, PluginCatalogEntry, RemovedEntry, cached_removed_entries, entry_capability_summary, entry_from_mapping,
-    filter_entries,
-    find_catalog_entry_for_user, find_removed, get_live_catalog_entry, load_catalog_live, match_removed,
-    resolved_removed_entries,
+    find_catalog_entry_for_user, get_live_catalog_entry, load_catalog_live, match_removed,
+    refresh_catalog_once, resolved_removed_entries,
     _NAME_RE, _normalize_repo,
 )
 from pm.filesystem import is_junction
@@ -45,8 +44,11 @@ def looks_like_catalog_name(identifier: str) -> bool:
 def raise_if_removed(*candidates: str) -> None:
     """``PluginOperationError`` when any candidate (name or repo URL) is on the kill list."""
     from hermes_cli.plugins_cmd import PluginOperationError
+    if not any(candidates):
+        return
+    entries = resolved_removed_entries()
     for candidate in candidates:
-        removed = find_removed(candidate)
+        removed = match_removed(candidate, entries)
         if removed is not None:
             detail = removed.reason or "no reason recorded"
             if removed.date:
@@ -988,7 +990,7 @@ def _render_entries(entries: list[PluginCatalogEntry], console) -> None:
 def cmd_search(term: str = "", *, json_output: bool = False) -> None:
     """Search the curated catalog (name/description/declared tools); empty term = browse everything."""
     from hermes_cli.plugins_cmd import _console
-    matches = filter_entries(load_catalog_live(include_curated=json_output), term)
+    matches = load_catalog_live(include_curated=json_output, query=term)
     if json_output:
         print(json.dumps({"query": term, "results": [
             {**e.to_dict(), "needs_newer_hermes": catalog_hermes_error(e)} for e in matches]}, indent=2))
@@ -1001,10 +1003,11 @@ def cmd_search(term: str = "", *, json_output: bool = False) -> None:
     _render_entries(matches, console)
 
 
+@refresh_catalog_once(force=False)
 def cmd_info(name: str) -> None:
     """Full catalog entry for *name*; falls back to installed-plugin details for non-catalog names."""
     from hermes_cli.plugins_cmd import _console, cmd_show
-    entry = find_catalog_entry_for_user(name, entries=load_catalog_live(include_curated=False))
+    entry = find_catalog_entry_for_user(name)
     if entry is None:
         cmd_show(name)
         return
@@ -1027,7 +1030,8 @@ def cmd_info(name: str) -> None:
                          ("Middleware", caps.provides_middleware), ("Env vars", caps.requires_env)):
         console.print(f"[dim]{label + ':':<12}[/dim] {', '.join(items) or '(none)'}")
     console.print()
-    removed = find_removed(entry.name) or find_removed(entry.repo)
+    removals = resolved_removed_entries()
+    removed = match_removed(entry.name, removals) or match_removed(entry.repo, removals)
     if removed is not None:
         console.print(f"[red bold]✗ REMOVED from catalog: {removed.reason or 'no reason recorded'}"
                       f"{f' ({removed.date})' if removed.date else ''}[/red bold]")
