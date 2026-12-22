@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -83,11 +82,12 @@ def test_the_old_bundled_name_finds_the_catalog_entry_but_saved_names_stay_exact
 
 
 @pytest.mark.parametrize(("legacy", "canonical"), [("google_meet", "google-meet"), ("teams_pipeline", "teams-pipeline")])
-def test_catalog_lookup_prefers_an_exact_entry_to_its_legacy_alias(monkeypatch, legacy, canonical):
-    alias_entry = SimpleNamespace(name=canonical)
-    exact_entry = SimpleNamespace(name=legacy)
-    monkeypatch.setattr(plugin_catalog, "load_catalog_live", lambda: [alias_entry, exact_entry])
-    assert plugin_catalog.find_catalog_entry_for_user(legacy) is exact_entry
+def test_catalog_lookup_prefers_an_exact_entry_to_its_legacy_alias(monkeypatch, tmp_path, legacy, canonical):
+    entries = [{"name": name, "repo": f"https://example.org/{name}", "sha": "a" * 40}
+               for name in (canonical, legacy)]
+    monkeypatch.setattr(plugin_catalog, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(plugin_catalog, "fetch_live_catalog", lambda: {"entries": entries})
+    assert plugin_catalog.find_catalog_entry_for_user(legacy).name == legacy
 
 
 @pytest.mark.parametrize("isolation", ["host", "in_process", None])
