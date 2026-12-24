@@ -197,7 +197,7 @@
       "stable": 2159,
       "volatile": 1247
     },
-    "tool_tokens": 11136,
+    "tool_tokens": 11135,
     "tools": [
       "browser_cdp",
       "browser_dialog",
