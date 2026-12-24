@@ -24,6 +24,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from agent.message_sanitization import ReasoningReplayRoute
 from agent.session_persistence import SessionPersistenceMixin
 from agent.turn_context import _stamp_api_content_sidecar, compose_user_api_content
 from persistence.conversation.messages import NewMessage
@@ -308,7 +309,7 @@ class TestMidTurnCompactionWireBackfill:
             persistence=persistence,
             session_id=sid,
             _session_persist_lock=threading.Lock(),
-            _copy_reasoning_content_for_api=lambda _s, _t: None,
+            _reasoning_replay_route=lambda: ReasoningReplayRoute(False, None),
             _should_sanitize_tool_calls=lambda: False,
         )
 
