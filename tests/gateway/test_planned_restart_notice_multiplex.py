@@ -6,6 +6,7 @@ profile's chat never heard that its gateway had restarted. The marker must also 
 every served profile was reached, or the missed channels are lost for good.
 """
 
+import asyncio
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -16,6 +17,7 @@ import gateway.delivery as gateway_delivery
 import gateway.run as gateway_run
 from gateway.config import GatewayConfig, HomeChannel, Platform, PlatformConfig
 from gateway.platforms.base import SendResult
+from hermes_constants import get_hermes_home
 
 ONLINE_NOTICE = "♻️ Gateway online — Hermes is back and ready."
 
@@ -69,6 +71,32 @@ async def test_planned_restart_notifies_every_served_profile(multiplex_runner):
     coder.send.assert_awaited_once(), "a served profile's home channel is owed the restart notice"
     assert coder.send.await_args.args[:2] == ("coder-home", ONLINE_NOTICE)
     assert not marker.exists(), "every owed target was notified — the obligation is discharged"
+
+
+@pytest.mark.asyncio
+async def test_home_chats_are_notified_side_by_side_each_in_its_profile_scope(multiplex_runner, tmp_path):
+    """Inbound stays queued until the boot pass ends, so one slow chat must not add its delay to the others'.
+    Neither send returns before both began, and a served profile's bot sends under that profile's home."""
+    runner, marker = multiplex_runner
+    coder_home = tmp_path / "profiles" / "coder"
+    coder_home.mkdir(parents=True)
+    runner._served_profile_homes = {"default": tmp_path, "coder": coder_home}
+    sending, both = {}, asyncio.Event()
+
+    async def send(chat_id, *_args, **_kwargs):
+        sending[chat_id] = get_hermes_home()
+        if len(sending) == 2:
+            both.set()
+        await asyncio.wait_for(both.wait(), timeout=5)
+        return SendResult(success=True, message_id="unit-test-notice")
+
+    runner.adapters[Platform.DISCORD] = SimpleNamespace(send_path_degraded=False, send=send)
+    runner._profile_adapters["coder"][Platform.TELEGRAM] = SimpleNamespace(send_path_degraded=False, send=send)
+
+    await runner._replay_pending_planned_restart_notification()
+
+    assert sending == {"launch-home": tmp_path, "coder-home": coder_home}
+    assert not marker.exists(), "both chats were reached"
 
 
 @pytest.mark.asyncio
