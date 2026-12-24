@@ -61,6 +61,24 @@ def test_a_large_member_is_compressed_off_the_calling_thread(tmp_path, home, mon
         assert archive.getinfo("large.json").compress_type == zipfile.ZIP_DEFLATED
 
 
+@pytest.mark.parametrize("cpus", [1, 8])
+def test_every_member_is_compressed_at_level_4(tmp_path, home, monkeypatch, cpus):
+    """The chosen trade of size for CPU, whichever path a host takes."""
+    monkeypatch.setattr(os, "process_cpu_count", lambda: cpus, raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: cpus)
+    (home / "large.json").write_bytes(_text(1_000_000))
+    levels: set[int] = set()
+    compressobj = zlib.compressobj
+
+    def recording(level, *args, **kwargs):
+        levels.add(level)
+        return compressobj(level, *args, **kwargs)
+
+    monkeypatch.setattr(zlib, "compressobj", recording)
+    assert backup._run_backup_locked(Namespace(output=str(tmp_path / "backup.zip")), home)
+    assert levels == {4}
+
+
 def test_an_archive_needs_no_extra_threads(tmp_path, home, monkeypatch):
     """A container's pids limit refuses new threads; the backup is complete all the same."""
     large = _text(3_000_000)
