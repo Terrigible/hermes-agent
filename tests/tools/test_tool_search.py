@@ -816,6 +816,31 @@ class TestDeferredCallSchemaProbe:
         assert "document_id" in parsed["parameters"]["properties"]
 
 
+    def test_schema_is_checked_once_per_version(self, monkeypatch):
+        """The metaschema check outweighs the argument check, and each bridge call is validated
+        twice. A server that republishes the tool with a new schema has the new one applied."""
+        from jsonschema import Draft202012Validator
+
+        from tools.deferral import validate_deferred_call_args
+
+        checked, check_schema = [], Draft202012Validator.check_schema
+        monkeypatch.setattr(Draft202012Validator, "check_schema",
+                            lambda schema, *a, **kw: (checked.append(schema), check_schema(schema, *a, **kw)))
+        name = "mcp_probe_schema_versions"
+
+        def publish(maximum):
+            self._register_schema(name, "mcp-probe", {
+                "type": "object", "properties": {"limit": {"type": "integer", "maximum": maximum}}}, [])
+
+        publish(50)
+        for _ in range(3):
+            assert validate_deferred_call_args(name, {"limit": 20}) is None
+        assert len(checked) == 1
+
+        publish(10)
+        assert "maximum" in validate_deferred_call_args(name, {"limit": 20})
+        assert len(checked) == 2
+
     def test_validator_never_blocks_unvalidatable_tools(self):
         from tools.deferral import validate_deferred_call_args
 
