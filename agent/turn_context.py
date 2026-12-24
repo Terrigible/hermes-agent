@@ -35,6 +35,7 @@ from agent.review_signals import memory_review_due
 from agent.stream_diag import turn_trace_mark
 from agent.prompt_refresh import refresh_warm_prompt
 from agent.prompt_cache_lifecycle.tier import maybe_upgrade_cache_tier
+from agent.message_sanitization import apply_reasoning_content_policy
 from agent.message_metadata import (
     PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, begin_turn_token, stamp_message_timestamp,
     TYPED_ASK, stamp_typed_ask, typed_ask_fields, typed_ask_text, REQUEST_REASONING_TOKENS, stamped_reasoning_tokens,
@@ -1883,6 +1884,8 @@ def build_api_messages(
     from session_rules.recovery import alias_duplicate_occurrence_wire_ids
     canonical_messages = alias_duplicate_occurrence_wire_ids(canonical_messages)
 
+    # One route per request: resolving it parses the endpoint URL, and no row can change it.
+    reasoning_route = agent._reasoning_replay_route()
     api_messages = []
     # Only the Responses converter needs the root boundary. Mark its wire copy, not durable
     # history or unrelated transports: later user-role nudges must not renew a task deadline.
@@ -1932,7 +1935,7 @@ def build_api_messages(
 
         # Replay stored reasoning on every carrier the active route reads (and strip the
         # rest): message_sanitization.reasoning_replay_route owns the decision.
-        agent._copy_reasoning_content_for_api(msg, api_msg)
+        apply_reasoning_content_policy(msg, api_msg, *reasoning_route)
         # finish_reason is rejected by strict APIs (e.g. Mistral).
         api_msg.pop("finish_reason", None)
         # Fill empty non-final user/assistant wire copies so the pre-call sanitizer

@@ -88,7 +88,6 @@ def _session_db(tmp_path, *session_ids):
 
 
 def _agent(db, session_id="s1", model="claude-opus-4-6", route=ANTHROPIC):
-    from agent.agent_runtime_helpers import copy_reasoning_content_for_api
     from agent.message_sanitization import ReasoningReplayRoute
     from agent.context_compressor import ContextCompressor
 
@@ -101,9 +100,6 @@ def _agent(db, session_id="s1", model="claude-opus-4-6", route=ANTHROPIC):
     )
     agent._needs_thinking_reasoning_pad = lambda: False
     agent._reasoning_replay_route = lambda: ReasoningReplayRoute(False, None)
-    agent._copy_reasoning_content_for_api = (
-        lambda source, target: copy_reasoning_content_for_api(agent, source, target)
-    )
     agent._should_sanitize_tool_calls = lambda: False
     agent._sanitize_api_messages = lambda value: value
     agent._emit_warning = agent._vprint = lambda *args, **kwargs: None

@@ -2,6 +2,8 @@
 
 from types import SimpleNamespace
 
+from agent.message_sanitization import ReasoningReplayRoute
+
 
 def _dummy_agent() -> SimpleNamespace:
     return SimpleNamespace(
@@ -19,7 +21,7 @@ def _dummy_agent() -> SimpleNamespace:
         model="gpt-5",
         provider="openai",
         api_mode="chat_completions",
-        _copy_reasoning_content_for_api=lambda *_: None,
+        _reasoning_replay_route=lambda: ReasoningReplayRoute(False, None),
         _should_sanitize_tool_calls=lambda: False,
     )
 

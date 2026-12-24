@@ -99,6 +99,7 @@ import copy
 import json
 
 from agent.compaction.replay_cleanup import canonicalize_replay_history
+from agent.message_sanitization import ReasoningReplayRoute
 from agent.transports.chat_completions import ChatCompletionsTransport
 from agent.turn_context import build_api_messages
 from persistence_assembly import open_persistence, profile_scope
@@ -162,8 +163,8 @@ class _SendAgent:
     _current_turn_timestamp = 10_000.0
 
     @staticmethod
-    def _copy_reasoning_content_for_api(_source, _target):
-        return None
+    def _reasoning_replay_route():
+        return ReasoningReplayRoute(False, None)
 
     @staticmethod
     def _should_sanitize_tool_calls():
