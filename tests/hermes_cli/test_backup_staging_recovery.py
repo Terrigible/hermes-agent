@@ -30,8 +30,8 @@ from tests.waiting import wait_until
 def _patch_db_copies(monkeypatch, copy) -> None:
     """Route every WAL-safe database copy a full backup makes through *copy*: a store file snapshots through the
     store admin's copy, any other database through ``backup._safe_copy_db``."""
-    monkeypatch.setattr(backup, "_safe_copy_db", copy)
-    monkeypatch.setattr(*store_copy_seam(), lambda src, dst, **_kwargs: copy(src, dst))
+    for seam in ((backup, "_safe_copy_db"), store_copy_seam()):
+        monkeypatch.setattr(*seam, lambda src, dst, **_kwargs: copy(src, dst))
 
 
 def _home(path: Path) -> Path:

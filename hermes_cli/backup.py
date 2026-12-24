@@ -356,13 +356,14 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
 
 # --- SQLite safe copy ---
 
-def _snapshot_db(src: Path, dst: Path) -> bool:
+def _snapshot_db(src: Path, dst: Path, *, durable: bool = True) -> bool:
     """WAL-safe snapshot of the database *src* into *dst*: a store file through its store admin, any other database
-    with ``_safe_copy_db``; False, with *dst* removed, when none can be made."""
+    with ``_safe_copy_db``; False, with *dst* removed, when none can be made. Pass ``durable=False`` only for a
+    *dst* that is read back and deleted: it is not flushed to disk."""
     if not _is_store_file(src):
-        return _safe_copy_db(src, dst)
+        return _safe_copy_db(src, dst, durable=durable)
     admin = open_store_admin(src)
-    return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
+    return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst, durable=durable)
 
 
 def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, out_path: Path) -> Optional[int]:
@@ -372,7 +373,7 @@ def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, ou
     """
     with staged_backup_file(out_path.parent, "snapshot.db") as tmp_db:
         warn_legacy_backup_file(abs_path)
-        if not _snapshot_db(abs_path, tmp_db):
+        if not _snapshot_db(abs_path, tmp_db, durable=False):  # the finished archive is what gets flushed
             return None
         _write_zip_file(zf, tmp_db, str(rel_path))
         return tmp_db.stat().st_size
