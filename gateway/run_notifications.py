@@ -28,26 +28,15 @@ from gateway.session import SessionEntry, SessionSource, SessionStore
 from gateway.session_detached import batch_admission_route, detached_session_id, follow_detached_pin
 from gateway.session_local_recovery import restore_completion_route
 from gateway.run_profile_home import completion_event_scope_or_refuse
-from gateway.run_shutdown import _delivery_target_key, _log_suppressed, _notice_target_key, _send_error, _send_failed
+from gateway.run_shutdown import _log_suppressed, _send_error, _send_failed
 from gateway.run_notifications_update import GatewayUpdateNotificationsMixin
 from gateway.run_notifications_ownership import GatewayNotificationOwnershipMixin, _local_completion_card
-from gateway.run_notifications_restart import GatewayRestartNoticeMixin
+from gateway.run_notifications_restart import GatewayRestartNoticeMixin, _served_notice_target_key
 from gateway import run_notifications_ledger as _ledger
 from session_rules.automation import process_completion_identity
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("gateway.run")
-
-
-def _served_notice_target_key(profile: Optional[str], platform_value: str, chat_id, thread_id) -> tuple:
-    """Notice-dedupe key for one SERVED profile's home channel.
-
-    A secondary uses the ``<profile>:<platform>`` key convention the runtime status already
-    stamps in ``gateway_state.json``; the launch profile keeps the bare platform value so a
-    marker written before this change still matches its delivered targets.
-    """
-    return _notice_target_key(
-        platform_value if profile is None else f"{profile}:{platform_value}", chat_id, thread_id)
 
 
 def _safe_delivery_transport(platform, config, adapters, *, profile: Optional[str] = None):
@@ -543,49 +532,6 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
                 atomic_json_write(path, data, indent=None)
             except Exception:
                 logger.warning("Planned-restart notification remains pending", exc_info=True)
-
-    async def _send_home_channel_startup_notifications(
-        self, *, skip_targets: Optional[set[tuple[str, str, Optional[str]]]] = None
-    ) -> set[tuple[str, str, Optional[str]]]:
-        """Notify EVERY served profile's configured home channels that the gateway is back online.
-
-        Best-effort, once per home CHAT — several served profiles can share one chat (a single
-        Telegram group for the whole host), and one host process restarting once owes that chat
-        one notice. Accounting stays per profile so the marker's owed set still discharges.
-        ``skip_targets`` lets startup avoid duplicate messages when a more specific restart
-        notification is queued for the same chat.
-        """
-        delivered: set[tuple[str, str, Optional[str]]] = set()
-        skipped = skip_targets or set()
-        message = t("gateway.startup.online")
-        targets = list(self._served_home_channel_transports())
-        # A chat already notified for ANOTHER profile is not notified again.
-        notified_chats = {
-            _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
-            for profile, platform, _cfg, home, _transport in targets
-            if _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id) in skipped
-        }
-        for profile, platform, platform_cfg, home, transport in targets:
-            if not platform_cfg.gateway_restart_notification:
-                logger.info(
-                    "Home-channel startup notification suppressed: %s has gateway_restart_notification=false",
-                    platform.value,
-                )
-                continue
-            target = _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id)
-            if target in skipped or target in delivered:
-                continue
-            chat = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
-            if chat in notified_chats:
-                delivered.add(target)
-                continue
-            if await self._send_home_channel_message(
-                platform, home, transport, message, "Home-channel startup notification failed for %s:%s: %s",
-            ):
-                notified_chats.add(chat)
-                delivered.add(target)
-                logger.info("Sent home-channel startup notification to %s:%s", platform.value, home.chat_id)
-        return delivered
 
     async def _send_session_db_warning_notifications(self) -> None:
         """Broadcast a state.db failure warning to all home channels.
