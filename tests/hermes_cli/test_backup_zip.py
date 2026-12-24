@@ -139,3 +139,14 @@ sys.exit(7 if not backup._run_backup_locked(Namespace(output=output), home) else
         assert archive.namelist() == ["config.yaml", "z-last.txt"]
         assert archive.read("z-last.txt") == b"still backed up"
     assert b"a-data.bin" not in output.read_bytes()
+
+
+def test_a_plain_backup_does_not_load_the_routine_pausing_code(tmp_path, home):
+    """Loading it costs about a second, and only ``--routines-paused`` uses it."""
+    script = ("import sys; from argparse import Namespace; from pathlib import Path; from hermes_cli import backup\n"
+              "assert backup._run_backup_locked(Namespace(output=sys.argv[2]), Path(sys.argv[1]))\n"
+              "sys.exit('hermes_cli.backup_keep_host' in sys.modules)")
+    child = subprocess.run([sys.executable, "-c", script, str(home), str(tmp_path / "backup.zip")],
+                           env={**os.environ, "HERMES_HOME": str(home)}, capture_output=True, text=True, timeout=120,
+                           check=False)
+    assert child.returncode == 0, child.stdout + child.stderr
