@@ -15,6 +15,7 @@ cached copy regardless of age, then falls back to the in-tree copy when no valid
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
@@ -24,7 +25,6 @@ import threading
 import time
 import zlib
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cache, lru_cache
@@ -61,6 +61,7 @@ _DOWNLOAD_DEADLINE_SECONDS = 60.0
 # client that refuses it silently installs its own in-tree pins and misses newer removals. 16 MiB leaves
 # room for roughly 9,000 entries while still bounding a hostile or broken response.
 _MAX_LIVE_BYTES = 16 * 1024 * 1024
+_REMOVED_TAIL_BYTES = 256 * 1024  # room for roughly 1,000 recalls
 # The docs host 301s the document to GitHub Pages. A redirect anywhere else (or to plain http) is
 # refused: the document names the repo + sha every catalog install clones, so its integrity rests on
 # HTTPS to hosts Nous publishes to, and an open redirect must not extend that trust to a third host.
@@ -635,8 +636,25 @@ def cached_removed_entries() -> list[RemovedEntry]:
 def _cached_removals(path: Path, _version: tuple) -> tuple[RemovedEntry, ...]:
     # A recall never expires. Keep just those rows, not the entire catalog,
     # and let read errors propagate so a transient failure is never memoized.
+    return tuple(_removed_from_list(_read_removed_rows(path)))
+
+
+def _read_removed_rows(path: Path) -> Any:
+    """``removed`` of a cached catalog. The publisher writes it as the last key of a 7 MB document, and every
+    process that loads an installed plugin needs only those rows, so they are decoded from the end of the file.
+    An array followed by nothing but one closing brace can only belong to the top-level object; a document laid
+    out any other way is parsed whole."""
+    with path.open("rb") as file:
+        file.seek(max(0, file.seek(0, os.SEEK_END) - _REMOVED_TAIL_BYTES))
+        _, key, rows = file.read().rpartition(b', "removed": ')
+    if key:
+        with contextlib.suppress(ValueError):
+            text = rows.decode("utf-8")
+            removed, end = json.JSONDecoder().raw_decode(text)
+            if isinstance(removed, list) and text[end:].strip() == "}":
+                return removed
     data = json.loads(path.read_text(encoding="utf-8-sig"))
-    return tuple(_removed_from_list(data.get("removed"))) if isinstance(data, dict) else ()
+    return data.get("removed") if isinstance(data, dict) else None
 
 
 def match_removed(
@@ -1046,7 +1064,7 @@ _update_catalog: ContextVar[Callable[[], Optional[dict[str, Any]]] | None] = Con
     "plugin_update_catalog", default=None)
 
 
-@contextmanager
+@contextlib.contextmanager
 def refresh_catalog_once(*, force: bool = True) -> Iterator[None]:
     """Share one fetch and its offline fallback. Read-only views can use the normal cache TTL."""
     if _update_catalog.get() is not None:

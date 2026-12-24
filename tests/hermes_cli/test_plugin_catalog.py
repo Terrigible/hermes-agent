@@ -874,6 +874,29 @@ def test_cached_removals_follow_profile_and_file_changes_without_sharing_mutable
     assert [e.name for e in pc.cached_removed_entries()] == ["shipped"]
 
 
+def test_published_removals_are_read_without_parsing_the_catalog(tmp_path, monkeypatch):
+    """Each process that loads an installed plugin asks for the recalls; the 7 MB document around them stays unread."""
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    _fresh_cache(tmp_path, monkeypatch, {
+        "generated_at": "2026-12-24T00:00:00Z", "entries": [{"name": "x" * 1_000_000}],
+        "removed": [{"name": "recalled", "reason": 'says "removed": [] \u00e9'}]})
+    monkeypatch.setattr(pc.json, "loads", lambda data: pytest.fail("parsed the whole catalog"))
+    assert [(e.name, e.reason) for e in pc.cached_removed_entries()] == [("recalled", 'says "removed": [] \u00e9')]
+
+
+@pytest.mark.parametrize(("document", "names"), [
+    ('{"entries": [], "removed": [{"name": "one"}], "note": "x"}', ["one"]),
+    ('{"entries": [{"name": "x", "removed": [{"name": "nested"}]}]}', []),
+    ('{"removed": [{"name": "one"}], "note": {"name": "x", "removed": [{"name": "nested"}]}}', ["one"]),
+    ('{"entries": [], "removed": [{"name": "one"}]', []),
+    ('{"entries": [], "removed": null}', []),
+], ids=["not-last", "nested-only", "nested-last", "truncated", "null"])
+def test_removals_come_only_from_the_top_level_of_any_layout(tmp_path, monkeypatch, document, names):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    _fresh_cache(tmp_path, monkeypatch, {}).write_text(document, encoding="utf-8")
+    assert [e.name for e in pc.cached_removed_entries()] == names
+
+
 def test_narrow_search_distinguishes_a_live_miss_from_an_unusable_catalog(tmp_path, monkeypatch):
     monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
     monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 0)
