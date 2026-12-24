@@ -1679,9 +1679,9 @@ class TestQuickSnapshotProjectsKanban:
         called = {"db": []}
         real = bk._safe_copy_db
 
-        def _spy(src, dst):
+        def _spy(src, dst, **kwargs):
             called["db"].append(str(src))
-            return real(src, dst)
+            return real(src, dst, **kwargs)
 
         monkeypatch.setattr(bk, "_safe_copy_db", _spy)
         snap_id = create_quick_snapshot(hermes_home=hermes_home)

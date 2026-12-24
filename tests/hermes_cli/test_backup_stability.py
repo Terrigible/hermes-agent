@@ -5,6 +5,8 @@ import json
 import os
 import sqlite3
 import stat
+from argparse import Namespace
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,7 @@ from hermes_cli.backup import (
     BackupInProgressError,
     _atomic_output_path,
     _backup_operation_lock,
+    _run_backup_locked,
     _write_full_zip_backup,
     create_quick_snapshot,
     list_quick_snapshots,
@@ -183,12 +186,56 @@ def test_failed_automatic_backup_preserves_previous_archive(tmp_path, monkeypatc
     archive = tmp_path / "automatic.zip"
     archive.write_bytes(b"previous-valid-backup")
 
-    monkeypatch.setattr("hermes_cli.backup._safe_copy_db", lambda _src, _dst: False)
+    monkeypatch.setattr("hermes_cli.backup._safe_copy_db", lambda _src, _dst, **_kwargs: False)
     monkeypatch.setattr(*store_copy_seam(), lambda _src, _dst, **_kwargs: False)
 
     assert _write_full_zip_backup(archive, home) is None
     assert archive.read_bytes() == b"previous-valid-backup"
     assert list(tmp_path.glob(".*.partial")) == []
+
+
+def _home_with_two_databases(tmp_path) -> Path:
+    """A store file and a plain database: each kind has its own copy function."""
+    home = tmp_path / ".hermes"
+    (home / "cron").mkdir(parents=True)
+    for name in ("state.db", "cron/executions.db"):
+        with closing(sqlite3.connect(home / name)) as conn, conn:
+            conn.execute("CREATE TABLE t (x TEXT)")
+    return home
+
+
+def _record_copy_flushing(monkeypatch) -> dict[str, bool]:
+    """Source file name -> whether SQLite flushes the copy it is about to write."""
+    flushed: dict[str, bool] = {}
+    connect = sqlite3.connect
+
+    class Recording(sqlite3.Connection):
+        def backup(self, target, **kwargs):
+            source = self.execute("PRAGMA database_list").fetchone()[2]
+            flushed[Path(source).name] = target.execute("PRAGMA synchronous").fetchone()[0] != 0
+            return super().backup(target, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, **{"factory": Recording, **kwargs}))
+    return flushed
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_full_backup_does_not_flush_the_database_copies_it_deletes(tmp_path, monkeypatch, automatic) -> None:
+    home, archive = _home_with_two_databases(tmp_path), tmp_path / "backup.zip"
+    flushed = _record_copy_flushing(monkeypatch)
+    if automatic:
+        assert _write_full_zip_backup(archive, home) == archive
+    else:
+        monkeypatch.setattr("hermes_cli.backup._collect_external_entries", lambda: ([], []))
+        assert _run_backup_locked(Namespace(output=str(archive)), home)
+    assert flushed == {"state.db": False, "executions.db": False}
+
+
+def test_quick_snapshot_flushes_the_database_copies_it_keeps(tmp_path, monkeypatch) -> None:
+    home = _home_with_two_databases(tmp_path)
+    flushed = _record_copy_flushing(monkeypatch)
+    assert create_quick_snapshot(hermes_home=home)
+    assert flushed == {"state.db": True, "executions.db": True}
 
 
 @pytest.mark.platforms("posix")  # directory fsync is a no-op on Windows
