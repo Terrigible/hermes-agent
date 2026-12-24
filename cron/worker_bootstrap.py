@@ -37,6 +37,7 @@ must stay, because ``cron.jobs`` needs dependencies before ``__main__`` can run.
 
 from __future__ import annotations
 
+import gc
 import os
 from pathlib import Path
 
@@ -51,6 +52,9 @@ def worker_bootstrap() -> None:
     """Run PM's dependency boot in the marked external worker (again after a relaunch)."""
     if not os.environ.get(WORKER_MARKER):
         return
+    # Loading this process runs ~130 collections over a heap that only grows (50-120 ms) and find
+    # next to nothing; ``finish_worker_startup()`` turns collection back on before the job runs.
+    gc.disable()
     from pm.environments import activate_dependencies
 
     from hermes_cli._startup_fast import project_root_str
@@ -67,3 +71,18 @@ def finish_worker_boot() -> None:
     import hermes_bootstrap
 
     os.environ.pop(WORKER_MARKER, None)
+
+
+def finish_worker_startup() -> None:
+    """Resume collection once everything the run needs is loaded, as ``hermes_cli.main`` does.
+
+    The loaded modules are frozen: they live as long as the process, and walking them once more at
+    interpreter exit took longer than most script-only jobs. No-op in a process whose collection
+    ``worker_bootstrap()`` did not pause.
+    """
+    if gc.isenabled():
+        return
+    from hermes_cli._startup_fast import freeze_startup_heap
+
+    freeze_startup_heap()
+    gc.enable()
