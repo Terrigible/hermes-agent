@@ -1,8 +1,10 @@
 """What the restart-safe worker loads and walks before its job runs.
 
 Most fires end without waking an agent, so the worker's own startup is their cost. Collection is
-paused while the process loads and the loaded heap is frozen for the run. Runs in a fresh
-interpreter: this one has collected already.
+paused while the process loads and the loaded heap is frozen for the run, and the gateway's startup
+module is loaded only for a profile whose config declares hooks (the positive case is
+test_external_worker_config_hooks.py). Runs in a fresh interpreter: this one has collected, and
+already holds whatever other tests imported.
 """
 
 import json
@@ -23,7 +25,8 @@ from cron import executions
 executions.adopt_claimed_execution = lambda execution_id: {"id": execution_id, "status": "running"}
 seen = {}
 def run_one_job(job, **_kw):
-    seen.update(collecting=gc.isenabled(), frozen=gc.get_freeze_count() > 0)
+    seen.update(collecting=gc.isenabled(), frozen=gc.get_freeze_count() > 0,
+                gateway_startup="gateway.run_startup" in sys.modules)
     return True
 sched.run_one_job = run_one_job
 payload = os.path.join(tmp, "payload.json")
@@ -48,6 +51,7 @@ def test_worker_loads_without_collecting_and_runs_with_the_loaded_heap_frozen(tm
     seen = _worker(tmp_path, {"_HERMES_CRON_WORKER_BOOT": "1"})
     assert seen["collecting_while_loading"] is False
     assert (seen["collecting"], seen["frozen"]) == (True, True)
+    assert seen["gateway_startup"] is False, "a profile without hooks loaded the gateway's startup module"
 
 
 def test_importing_cron_outside_the_worker_leaves_collection_alone(tmp_path):

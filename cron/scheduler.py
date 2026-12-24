@@ -39,7 +39,8 @@ _checkout_root = Path(__file__).resolve().parent.parent
 if str(_checkout_root) not in sys.path:
     sys.path.append(str(_checkout_root))
 
-from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot, finish_worker_startup
+from cron.worker_bootstrap import (
+    WORKER_MARKER, finish_worker_boot, finish_worker_startup, register_owner_config_hooks)
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
 from cron.env_settings import cron_env_setting
@@ -3708,14 +3709,9 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
         discover_plugins()
         hydrate_profile_secret_sources(profile_home)
         secret_token = set_secret_scope(build_profile_secret_scope(profile_home), profile_home=str(profile_home))
-        # This process never ran gateway startup, so the OWNING profile's ``hooks:`` block (shell
-        # hooks + ``hooks.outbound``) was never registered and cron sessions silently lost it
-        # (#131764). Same helper the gateway uses per profile; it must run inside the secret scope
-        # because ``secret_env`` targets resolve through ``get_secret`` (raises unscoped under multiplex).
-        from gateway.run_startup import GatewayStartupMixin
-
-        GatewayStartupMixin._register_config_hooks(
-            "Cron external worker: config hook registration failed", level=logging.WARNING)
+        # Inside the secret scope: ``hooks.outbound`` ``secret_env`` targets resolve through
+        # ``get_secret`` (raises unscoped under multiplex).
+        register_owner_config_hooks()
         with use_cron_store(profile_home):
             if adopt_with_retry(execution_id) is None:
                 logger.error(
