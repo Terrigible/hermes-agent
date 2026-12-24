@@ -343,7 +343,7 @@ async def test_connect_timeout_cancels_bot_task(monkeypatch):
         raise TimeoutError()
 
     monkeypatch.setattr(
-        discord_platform, "_wait_for_ready_or_bot_exit", fake_wait_for_ready
+        discord_platform, "wait_for_ready_or_bot_exit", fake_wait_for_ready
     )
 
     ok = await adapter.connect()
@@ -927,3 +927,47 @@ async def test_safe_sync_patches_description_only_change():
     assert summary["updated"] == 1
     fake_http.edit_global_command.assert_awaited_once_with(999, 42, desired)
     fake_http.upsert_global_command.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("allowed, outage, early", [
+    ("769524422783664158", False, True),   # numeric allowlist: nothing left for on_ready to resolve
+    ("769524422783664158", True, False),   # a guild READY listed never arrives: on_ready releases
+    ("alice", False, False),               # usernames resolve in on_ready, before any message is admitted
+])
+async def test_connect_is_ready_once_every_listed_guild_arrived(monkeypatch, allowed, outage, early):
+    """discord.py holds ``on_ready`` back 2 s after the last guild; ``connect()`` need not wait for it."""
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", allowed)
+    monkeypatch.setattr("gateway.status.acquire_scoped_lock", lambda scope, identity, metadata=None: (True, None))
+    monkeypatch.setattr("gateway.status_scoped_locks.release_scoped_lock", lambda scope, identity: None)
+    monkeypatch.setattr(discord_platform.Intents, "default", lambda: SimpleNamespace())
+    guilds_sent, stream_ended = asyncio.Event(), asyncio.Event()
+
+    class StreamingBot(FakeBot):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.guilds = [SimpleNamespace(unavailable=True, name=n, members=[], member_count=0) for n in "ab"]
+
+        async def start(self, token):
+            for index, guild in enumerate(self.guilds):
+                guild.unavailable = outage and index == 1
+                if not guild.unavailable and "on_guild_available" in self._events:
+                    await self._events["on_guild_available"](guild)
+                assert index == 1 or not adapter._ready_event.is_set(), "ready before the second guild arrived"
+            guilds_sent.set()
+            await stream_ended.wait()
+            await self._events["on_ready"]()
+
+    monkeypatch.setattr(discord_platform.commands, "Bot", StreamingBot)
+    adapter = DiscordAdapter(PlatformConfig(enabled=True, token="test-token"))
+    connecting = asyncio.create_task(adapter.connect())
+    try:
+        await asyncio.wait_for(guilds_sent.wait(), timeout=5)
+        assert adapter._ready_event.is_set() is early
+        if early:
+            assert await asyncio.wait_for(connecting, timeout=5) is True
+        stream_ended.set()
+        assert await asyncio.wait_for(connecting, timeout=5) is True
+    finally:
+        stream_ended.set()
+        await adapter.disconnect()
