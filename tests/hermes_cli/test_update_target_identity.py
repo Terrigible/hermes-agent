@@ -90,11 +90,17 @@ def update_tree(tmp_path, monkeypatch):
 
 
 @pytest.mark.platforms('posix')
-@pytest.mark.parametrize('case', ['fork-ahead', 'switch-branch', 'upstream-only', 'unavailable'])
+@pytest.mark.parametrize('case', ['fork-ahead', 'switch-branch', 'upstream-only', 'unavailable', 'current'])
 def test_fork_comparison_finishes_before_gateway_pause(update_tree, monkeypatch, case):
     t = update_tree
     t.args.channel = 'main'
-    monkeypatch.setattr(cli_main, '_sync_with_upstream_if_needed', _sync_with_upstream_if_needed)
+    applied = []
+
+    def sync(*args, **kwargs):
+        applied.append(kwargs['check'].target)
+        return _sync_with_upstream_if_needed(*args, **kwargs)
+
+    monkeypatch.setattr(cli_main, '_sync_with_upstream_if_needed', sync)
     upstream = t.origin.parent / 'upstream'
     git(t.origin.parent, 'clone', '-q', str(t.origin), str(upstream))
     git(t.clone, 'remote', 'add', 'upstream', str(upstream))
@@ -102,8 +108,10 @@ def test_fork_comparison_finishes_before_gateway_pause(update_tree, monkeypatch,
         git(t.clone, 'checkout', '-q', 'main')
     if case == 'unavailable':
         upstream.rename(upstream.with_name('offline'))
-    elif case == 'fork-ahead':
+    elif case in {'fork-ahead', 'current'}:
         git(upstream, 'reset', '--hard', t.base)
+        if case == 'current':
+            git(t.origin, 'reset', '--hard', t.base)
     else:
         git(t.origin, 'reset', '--hard', t.base if case == 'upstream-only' else t.wanted)
 
@@ -129,7 +137,13 @@ def test_fork_comparison_finishes_before_gateway_pause(update_tree, monkeypatch,
     monkeypatch.setattr(update_cmd_commit, 'target_syntax_error', observe_preflight)
     monkeypatch.setattr(update_cmd_posix_pause, '_pause', lambda token: events.append('pause'))
     cli_main.cmd_update(t.args)
+    assert applied == ([t.newer] if case in {'switch-branch', 'upstream-only'} else [])
     assert events.count('fetch') == 1
+    if case == 'current':
+        assert 'pause' not in events
+        assert t.requests[0]['expected_sha'] == git(t.clone, 'rev-parse', 'HEAD') == t.base
+        assert t.requests[0]['completion_message'] == '✓ Already up to date!'
+        return
     assert events.index('fetch') < events.index('pause')
     if case != 'unavailable':
         assert events.index('compare') < events.index('pause')

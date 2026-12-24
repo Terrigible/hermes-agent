@@ -1167,12 +1167,11 @@ def _pull_updates(
                 _commit.owe_restore_of(_m().PROJECT_ROOT, pre_pull_sha)
             raise
         pull_marker.unlink(missing_ok=True)  # git exited 0: the tree is whole at the target
-        if upstream_check is not None:
+        if upstream_check is not None and upstream_check.target is not None:
             # Only a second move could hide a failed origin merge. Always verify the final tree.
-            if upstream_check.target is not None:
-                _verify_head_after_pull(
-                    git_cmd, branch, movement_baseline, in_place_update=in_place_update,
-                    _windows_gateway_resume=_windows_gateway_resume)
+            _verify_head_after_pull(
+                git_cmd, branch, movement_baseline, in_place_update=in_place_update,
+                _windows_gateway_resume=_windows_gateway_resume)
             try:
                 _m()._sync_with_upstream_if_needed(
                     git_cmd, _m().PROJECT_ROOT, check=upstream_check,
@@ -1466,7 +1465,7 @@ def _prepare_checkout_for_update(
 
     # A fork can match origin yet trail upstream. Apply that fast-forward before the no-update
     # return so it still gets dependency refresh, gateway restart and fleet verification (#73108).
-    if commit_count == 0 and upstream_check is not None:
+    if commit_count == 0 and upstream_check is not None and upstream_check.target is not None:
         pre_sync_sha = _capture_head_sha(git_cmd, _m().PROJECT_ROOT)
         try:
             upstream_checked = _m()._sync_with_upstream_if_needed(
