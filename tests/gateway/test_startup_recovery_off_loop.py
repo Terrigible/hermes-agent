@@ -70,3 +70,28 @@ async def test_startup_recovery_reads_the_store_off_the_event_loop(tmp_path, mon
             assert loop_thread not in threads, f'the {kind} read ran on the event loop thread'
     finally:
         runner.session_store.close_all_db_handles()
+
+
+@pytest.mark.asyncio
+async def test_startup_recovery_with_nothing_queued_walks_no_lineage(tmp_path, monkeypatch):
+    """Boot runs this once per served profile over every profile's routes, before cron may start: with no
+    queued row there is nothing a route could carry, whatever the size of the routing index."""
+    from gateway.config import GatewayConfig, Platform
+    from gateway.run import GatewayRunner
+    from gateway.run_runtime import recover_profile_native_sessions
+    from gateway.session import SessionSource
+    from gateway.session_authority import initialize_session_authority
+
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setattr('gateway.run._hermes_home', tmp_path)
+    monkeypatch.setattr('hermes_state.DEFAULT_DB_PATH', tmp_path / 'state.db')
+    runner = GatewayRunner(GatewayConfig(multiplex_profiles=False, sessions_dir=tmp_path / 'sessions'))
+    authority = await initialize_session_authority(runner, profile_id=str(tmp_path), instance_id='only')
+    authority.register(SessionSource(platform=Platform.TELEGRAM, chat_id='42', chat_type='dm', user_id='42'))
+    walked = []
+    monkeypatch.setattr(authority, 'logical_owner', walked.append)
+    try:
+        assert await recover_profile_native_sessions(runner, authority) == {}
+        assert runner.session_store.list_sessions() and not walked
+    finally:
+        runner.session_store.close_all_db_handles()
