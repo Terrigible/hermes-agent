@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import stat
+import zipfile
 from argparse import Namespace
 from contextlib import closing
 from pathlib import Path
@@ -347,3 +348,40 @@ def test_quick_snapshot_publishes_where_directories_cannot_be_fsynced(tmp_path, 
 
     assert snapshot_id is not None
     assert (home / "state-snapshots" / snapshot_id / "config.yaml").is_file()
+
+
+def test_manual_backup_logs_which_files_failed_and_why(tmp_path, monkeypatch, caplog) -> None:
+    """A nightly run's output is often gone by the time someone reads the log: a count names no file."""
+    home = _home_with_two_databases(tmp_path)
+    (home / "notes.txt").write_bytes(b"do not log this text")
+    write = zipfile.ZipFile.write
+
+    def refuse_notes(self, filename, arcname=None, *args, **kwargs):
+        if arcname == "notes.txt":
+            raise PermissionError(errno.EACCES, "Permission denied", str(filename))
+        return write(self, filename, arcname, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "write", refuse_notes)
+    monkeypatch.setattr("hermes_cli.backup._safe_copy_db", lambda _src, _dst, **_kwargs: False)
+    monkeypatch.setattr("hermes_cli.backup._collect_external_entries", lambda: ([], []))
+    with caplog.at_level("INFO", logger="hermes_cli.backup"):
+        assert _run_backup_locked(Namespace(output=str(tmp_path / "backup.zip")), home) is False
+
+    assert "status=complete" in caplog.text and "errors=2 bytes=" in caplog.text  # the existing count stays
+    [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "notes.txt: [Errno 13] Permission denied" in warning
+    assert f"{Path('cron/executions.db')}: SQLite safe copy failed" in warning
+    assert "do not log this text" not in caplog.text
+
+
+@pytest.mark.platforms("posix")  # Windows file names cannot hold a line break
+def test_a_file_name_cannot_forge_a_log_line(tmp_path, monkeypatch, caplog) -> None:
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "config.yaml").write_bytes(b"model: {}\n")
+    (home / "a\nINFO forged").write_bytes(b"x")
+    os.utime(home / "a\nINFO forged", (0, 0))  # a zip cannot store 1970, so this member fails
+    monkeypatch.setattr("hermes_cli.backup._collect_external_entries", lambda: ([], []))
+    assert _run_backup_locked(Namespace(output=str(tmp_path / "backup.zip")), home) is False
+    [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "a\\nINFO forged" in warning and "\n" not in warning
