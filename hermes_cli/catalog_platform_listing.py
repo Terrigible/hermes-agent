@@ -141,7 +141,7 @@ def available_catalog_platforms(provided: Optional[Collection[str]] = None) -> l
 
     home = get_hermes_home()
     have = (provided_platforms() if provided is None else frozenset(provided)) | installed_catalog_names()
-    entries = [e for e in load_catalog_live() if e.category == "platform" and e.name not in have]
+    entries = [e for e in load_catalog_live(category="platform") if e.name not in have]
     offered: list[tuple[Any, Badge]] = []
     for entry in entries:
         badge = badge_for(entry)

@@ -246,6 +246,10 @@ def _reviewed_scan_findings(raw: Any, label: str) -> tuple[ReviewedScanFinding, 
 _PendingDefaults = list[tuple[PluginCatalogEntry, str]]
 
 
+def _row_category(raw: dict[str, Any]) -> str:
+    return str(raw.get("category") or "desktop")
+
+
 def entry_from_mapping(
     data: Any, label: str, *, pending: _PendingDefaults | None = None,
 ) -> Optional[PluginCatalogEntry]:
@@ -257,7 +261,7 @@ def entry_from_mapping(
     repo = str(data.get("repo") or "")
     sha = str(data.get("sha") or "").strip().lower()
     tier = str(data.get("tier") or "community")
-    category = str(data.get("category") or "desktop")
+    category = _row_category(data)
     problem = (
         f"invalid name {name!r} (must match [a-z0-9_-]{{1,64}})" if not _NAME_RE.match(name)
         else f"repo must be an https:// URL (got {repo!r})" if not repo.startswith("https://")
@@ -562,8 +566,10 @@ def _matches_search(q: str, name: str, description: str, tools: list[str]) -> bo
     return q in name.lower() or q in description.lower() or any(q in tool.lower() for tool in tools)
 
 
-def filter_entries(entries: list[PluginCatalogEntry], query: str) -> list[PluginCatalogEntry]:
-    """Case-insensitive substring match over name, description and declared tools; empty query = all."""
+def filter_entries(entries: list[PluginCatalogEntry], query: str, category: str = "") -> list[PluginCatalogEntry]:
+    """Case-insensitive substring match over name, description and declared tools, within *category*; empty = all."""
+    if category:
+        entries = [e for e in entries if e.category == category]
     q = (query or "").strip().lower()
     if not q:
         return entries
@@ -982,9 +988,11 @@ def _tree_is_newer(data: dict) -> Optional[bool]:
     return (tree_t > live_t) if (live_t is not None and tree_t is not None) else None
 
 
-def _matches_live_row(raw: Any, q: str) -> bool:
-    if not isinstance(raw, dict):
+def _matches_live_row(raw: Any, q: str, category: str) -> bool:
+    if not isinstance(raw, dict) or (category and _row_category(raw) != category):
         return False
+    if not q:
+        return True
     caps = raw.get("capabilities")
     tools = _str_list(caps.get("provides_tools")) if isinstance(caps, dict) else []
     return _matches_search(q, str(raw.get("name") or ""), str(raw.get("description") or "").strip(), tools)
@@ -995,10 +1003,11 @@ def _has_valid_entry(rows: list) -> bool:
 
 
 def entries_from_live_payload(
-    data: Any, *, include_curated: bool = True, query: str = "",
+    data: Any, *, include_curated: bool = True, query: str = "", category: str = "",
 ) -> Optional[list[PluginCatalogEntry]]:
     """Parse and merge a live-catalog JSON payload with the in-tree catalog (newer pin wins).
-    Returns ``None`` when *data* is not a valid non-empty catalog payload."""
+    Returns ``None`` when *data* is not a valid non-empty catalog payload. *query* and *category* return
+    what :func:`filter_entries` would leave of the whole catalog, without building the rest when they can."""
     if not isinstance(data, dict):
         return None
     raw_entries = data.get("entries")
@@ -1007,28 +1016,29 @@ def entries_from_live_payload(
     # Only a current live document decides every searchable field. An older
     # or undated one can lose a pin (and its description or tools) to the tree.
     q = (query or "").strip().lower()
-    tree_is_newer = _tree_is_newer(data) if q else None
-    early = bool(q) and tree_is_newer is False
+    narrow = bool(q or category)
+    tree_is_newer = _tree_is_newer(data) if narrow else None
+    early = narrow and tree_is_newer is False
     pending: _PendingDefaults = []
     entries = [e for i, raw in enumerate(raw_entries)
-               if (not early or _matches_live_row(raw, q))
+               if (not early or _matches_live_row(raw, q, category))
                and (e := entry_from_mapping(raw, f"{LIVE_CATALOG_URLS[0]}#{i}", pending=pending)) is not None]
     if not entries:
         # An authoritative miss must not resurrect a shipped plugin.
         return [] if early and _has_valid_entry(raw_entries) else None
-    if not q:
+    if not narrow:
         tree_is_newer = _tree_is_newer(data)
     in_tree: dict[str, PluginCatalogEntry] = {}
     if tree_is_newer is not False or include_curated:
-        # Small searches can resolve conventional filenames without scanning the directory.
-        in_tree = (_named_catalog_entries({e.name for e in entries}) if early and len(entries) <= 16
+        # A category and a small search can resolve conventional filenames without scanning the directory.
+        in_tree = (_named_catalog_entries({e.name for e in entries}) if early and (category or len(entries) <= 16)
                    else _live_tree_entries(entries, raw_entries))
     for entry, spec in pending:
         entry.default = _default_here(spec)
     if in_tree:
         raw_by_name = {str(raw.get("name")): raw for raw in raw_entries if isinstance(raw, dict)}
         entries = [_merge_live_entry(e, in_tree.get(e.name), raw_by_name[e.name], tree_is_newer) for e in entries]
-    return entries if early else filter_entries(entries, q)
+    return entries if early else filter_entries(entries, q, category)
 
 
 def live_cache_signature(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[str]:
@@ -1044,7 +1054,8 @@ def live_cache_signature(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[
     return f"{st.st_mtime_ns}:{st.st_size}"
 
 
-def load_catalog_cached(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[list[PluginCatalogEntry]]:
+def load_catalog_cached(max_age: float = LIVE_CATALOG_TTL_SECONDS, *,
+                        category: str = "") -> Optional[list[PluginCatalogEntry]]:
     """Merged catalog entries from the on-disk live cache when younger than *max_age* (default
     :data:`LIVE_CATALOG_TTL_SECONDS`), with ZERO network I/O. Returns ``None`` when the cache is missing,
     older, or unreadable."""
@@ -1055,7 +1066,7 @@ def load_catalog_cached(max_age: float = LIVE_CATALOG_TTL_SECONDS) -> Optional[l
         data = json.loads(cache.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return None
-    return entries_from_live_payload(data)
+    return entries_from_live_payload(data, category=category)
 
 
 # One snapshot for the kill list, pin checks and re-pins in a manual operation.
@@ -1082,14 +1093,16 @@ def _catalog_payload() -> Optional[dict[str, Any]]:
     return (_update_catalog.get() or fetch_live_catalog)()
 
 
-def load_catalog_live(*, include_curated: bool = True, query: str = "") -> list[PluginCatalogEntry]:
+def load_catalog_live(*, include_curated: bool = True, query: str = "",
+                      category: str = "") -> list[PluginCatalogEntry]:
     """Entries from the live (or cached) catalog, else the in-tree catalog. When both name an entry at
     different pins the NEWER source supplies it — right after ``hermes update`` bumps an in-tree pin,
     a cache fetched before the bump must not re-install the old one (see :func:`_prefer_in_tree_entry`)."""
-    merged = entries_from_live_payload(_catalog_payload(), include_curated=include_curated, query=query)
+    merged = entries_from_live_payload(_catalog_payload(), include_curated=include_curated, query=query,
+                                       category=category)
     if merged is not None:
         return merged
-    return [dataclasses.replace(e, shipped_fallback=True) for e in filter_entries(load_catalog(), query)]
+    return [dataclasses.replace(e, shipped_fallback=True) for e in filter_entries(load_catalog(), query, category)]
 
 
 # Curated display fields a published doc older than the field does not carry. ``generated_at`` is the

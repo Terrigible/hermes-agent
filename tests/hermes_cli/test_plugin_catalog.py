@@ -819,6 +819,30 @@ def test_search_matches_filtering_the_resolved_catalog(tmp_path, monkeypatch, tr
         assert pc.load_catalog_live(query=query) == pc.filter_entries(full, query)
 
 
+@pytest.mark.parametrize("tree_time", [0.0, None, 2_000_000_000.0])
+def test_a_category_is_what_filtering_the_resolved_catalog_leaves(tmp_path, monkeypatch, caplog, tree_time):
+    """Whichever source is newer: a checkout that wins a pin decides that entry's category too."""
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: tree_time)
+    for file, entry in (
+            ("becomes.yaml", _entry("becomes", sha="b" * 40, version="2", category="platform")),
+            ("leaves.yaml", _entry("leaves", sha="b" * 40, version="2", category="tools")),
+            ("alias.yaml", _entry("renamed", title="Checkout", onboarding=True, category="platform"))):
+        (tmp_path / file).write_text(yaml.safe_dump(entry))
+    _fresh_cache(tmp_path, monkeypatch, {
+        "generated_at": "2026-09-22T10:00:00Z",
+        "entries": [_entry("becomes", version="1", category="tools"), _entry("leaves", version="1", category="platform"),
+                    _entry("renamed", category="platform"), _entry("published", category="platform"), _entry("plain"),
+                    _entry("badpin", sha="bad", category="platform")],
+    })
+    full = pc.load_catalog_live()
+    for category in ("tools", "desktop", "voice", "platform"):
+        caplog.clear()
+        assert pc.load_catalog_live(category=category) == [e for e in full if e.category == category]
+    assert "sha must be a full 40-character hex commit SHA (got 'bad')" in caplog.text
+    assert pc.load_catalog_cached(category="platform") == [e for e in full if e.category == "platform"]
+
+
 def test_offline_lookup_and_narrow_live_search_skip_unrelated_manifests(tmp_path, monkeypatch):
     monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
     monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 0)
