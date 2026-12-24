@@ -3,7 +3,7 @@
 Deflate is most of a backup's time, and ``zipfile`` runs it on one core. Here a large member is cut
 into blocks that worker threads deflate at the same time (zlib releases the GIL). Each block is primed
 with the 32 KiB before it and ends on a byte boundary, so the blocks joined in order are one ordinary
-deflate stream: any zip reader restores it, and it is about 0.01% larger than a single-core one.
+deflate stream: any zip reader restores it, and it is about 0.02% larger than a single-core one.
 """
 import os
 import zipfile
@@ -15,7 +15,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-_LEVEL = 6
+# Of the one-core and the several-core path alike. Level 6 costs about 70% more CPU for an archive 3% smaller.
+_LEVEL = 4
 _BLOCK_BYTES = 256 * 1024
 _HISTORY_BYTES = 32 * 1024  # how far back deflate can refer
 _MAX_WORKERS = 4
