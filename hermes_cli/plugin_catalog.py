@@ -15,6 +15,7 @@ cached copy regardless of age, then falls back to the in-tree copy when no valid
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
@@ -24,7 +25,6 @@ import threading
 import time
 import zlib
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import cache
@@ -63,6 +63,7 @@ _DOWNLOAD_DEADLINE_SECONDS = 60.0
 # client that refuses it silently installs its own in-tree pins and misses newer removals. 16 MiB leaves
 # room for roughly 9,000 entries while still bounding a hostile or broken response.
 _MAX_LIVE_BYTES = 16 * 1024 * 1024
+_REMOVED_TAIL_BYTES = 256 * 1024  # room for roughly 1,000 recalls
 # The docs host 301s the document to GitHub Pages. A redirect anywhere else (or to plain http) is
 # refused: the document names the repo + sha every catalog install clones, so its integrity rests on
 # HTTPS to hosts Nous publishes to, and an open redirect must not extend that trust to a third host.
@@ -634,16 +635,36 @@ def _cached_live_removals(cache: Path) -> list[RemovedEntry]:
     """The removals of the cached live copy, parsed once per version of the file: a profile's plugin load asks
     once per installed plugin, and the document holds every catalog entry (megabytes) for a short list."""
     try:
-        version = file_cache_version(cache)
+        st = cache.stat()
+        version = file_cache_version(cache, st)
     except OSError:
         return []
     held = _LIVE_REMOVALS.get(cache)
     if held is None or held[0] != version:
-        data = _stale_live_cache(cache)
-        if data is None:  # unreadable now: never remembered, or a recalled plugin would load until the file changes
+        removed = _read_removed_rows(cache, st.st_size)
+        if removed is None:  # Never remember an unreadable file as an empty recall list.
             return []
-        held = _LIVE_REMOVALS[cache] = (version, _removed_from_list(data.get("removed")))
+        held = _LIVE_REMOVALS[cache] = (version, removed)
     return [dataclasses.replace(row) for row in held[1]]
+
+
+def _read_removed_rows(path: Path, size: int) -> Optional[list[RemovedEntry]]:
+    """``removed`` of a cached catalog. The publisher writes it as the last key of a 7 MB document, and every
+    process that loads an installed plugin needs only those rows, so they are decoded from the end of the file.
+    An array followed by nothing but one closing brace can only belong to the top-level object; a document laid
+    out any other way is parsed whole."""
+    if size > _REMOVED_TAIL_BYTES:
+        with contextlib.suppress(OSError, ValueError, RecursionError):
+            with path.open("rb") as file:
+                file.seek(-_REMOVED_TAIL_BYTES, os.SEEK_END)
+                _, key, rows = file.read().rpartition(b', "removed": ')
+            if key:
+                text = rows.decode("utf-8")
+                removed, end = json.JSONDecoder().raw_decode(text)
+                if isinstance(removed, list) and text[end:].strip() == "}":
+                    return _removed_from_list(removed)
+    data = _stale_live_cache(path)
+    return _removed_from_list(data.get("removed")) if data is not None else None
 
 
 def match_removed(
@@ -836,7 +857,7 @@ class SharedCatalogDownload:
 _shared_download: ContextVar[Optional[SharedCatalogDownload]] = ContextVar("plugin_catalog_download", default=None)
 
 
-@contextmanager
+@contextlib.contextmanager
 def share_catalog_download(download: SharedCatalogDownload) -> Iterator[None]:
     """Inside, a :func:`fetch_live_catalog` that needs the network takes *download* instead of making its
     own request. Whether a home needs it is still decided by that home's cached copy alone."""
@@ -1142,7 +1163,7 @@ _update_catalog: ContextVar[Callable[[], Optional[dict[str, Any]]] | None] = Con
     "plugin_update_catalog", default=None)
 
 
-@contextmanager
+@contextlib.contextmanager
 def refresh_catalog_once(*, force: bool = True) -> Iterator[None]:
     """Share one fetch and its offline fallback. Read-only views can use the normal cache TTL."""
     if _update_catalog.get() is not None:
