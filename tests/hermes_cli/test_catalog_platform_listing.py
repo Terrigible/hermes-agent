@@ -30,7 +30,8 @@ def fixture_catalog(monkeypatch):
     entries = [entry("chatone", "official"), entry("chattwo", "verified"), entry("labschat", "community", repo=LABS),
                entry("commchat", "community", repo="https://github.com/someone/commchat"),
                entry("toolx", "official", category="desktop")]
-    monkeypatch.setattr(plugin_catalog, "load_catalog_live", lambda: list(entries))
+    monkeypatch.setattr(plugin_catalog, "load_catalog_live",
+                        lambda category="": plugin_catalog.filter_entries(list(entries), "", category))
     monkeypatch.setattr(plugin_catalog, "load_catalog", lambda *a, **k: list(entries))
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)  # the suite's opt-out; config decides here
 

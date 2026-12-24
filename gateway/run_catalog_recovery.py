@@ -246,8 +246,8 @@ def _look(start: _Start, owed: list[Path]) -> list[Path]:
                         plugin_catalog.fetch_live_catalog()
                         copy = plugin_catalog.live_cache_signature()  # equal for homes given the same download
                         if copy is None or copy != parsed:
-                            entries, parsed = plugin_catalog.load_catalog_live(), copy
-                        if not pending_entries(home, _catalog=entries):
+                            entries, parsed = plugin_catalog.load_catalog_live(category="platform"), copy
+                        if not pending_entries(home, _platforms=entries):
                             continue
                 if recover_left_core_in(home, hydrate_secrets=hydrate):
                     installed.append(home)

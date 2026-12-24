@@ -228,8 +228,7 @@ def test_catalog_platform_credentials_install_a_default_entry_and_point_to_any_o
     (home / ".env").write_text("CHATONE_TOKEN=a\nCHATTWO_TOKEN=b\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
-    monkeypatch.setattr(catalog, "load_catalog_live", lambda: entries)
-    monkeypatch.setattr(default_plugins, "default_entries", lambda: [e for e in entries if e.default])
+    monkeypatch.setattr(catalog, "load_catalog_live", lambda category="": entries)
     monkeypatch.setattr(catalog_platforms, "_attempted", {})
     calls = []
 
@@ -247,6 +246,44 @@ def test_catalog_platform_credentials_install_a_default_entry_and_point_to_any_o
     told = [line for line in said if "chattwo" in line]
     assert len(told) == 1 and "`hermes plugins install chattwo`" in told[0] and "CHATTWO_TOKEN" in told[0]
     assert not any("chatthree" in line for line in said)
+
+
+def test_each_profiles_start_builds_only_the_platforms_of_its_own_current_catalog(tmp_path, monkeypatch):
+    """A boot asks once per served profile, before the gateway answers. The published catalog holds thousands of
+    entries of other kinds; building them all for each profile took ~0.3 s a profile, and ~1 s for the first."""
+    import hermes_cli.plugin_catalog as catalog
+    from hermes_cli import catalog_platforms
+
+    built = []
+    real_entry = catalog.entry_from_mapping
+    monkeypatch.setattr(catalog, "entry_from_mapping",
+                        lambda data, label, **kw: built.append(data.get("name")) or real_entry(data, label, **kw))
+    monkeypatch.setattr(catalog, "in_tree_catalog_time", lambda: 0.0)
+    monkeypatch.setattr(catalog, "get_catalog_dir", lambda: tmp_path / "no-checkout")
+    monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
+
+    def row(name, category, **over):
+        return {"name": name, "repo": "https://github.com/example/x", "sha": "a" * 40, "category": category,
+                "capabilities": {"requires_env": ["CHAT_TOKEN"]}, **over}
+
+    def publish(home, *rows):
+        (home / "cache").mkdir(parents=True, exist_ok=True)
+        (home / ".env").write_text("CHAT_TOKEN=t\n", encoding="utf-8")
+        (home / "cache" / "plugin-catalog.json").write_text(
+            json.dumps({"generated_at": "2026-09-22T10:00:00Z", "entries": list(rows)}), encoding="utf-8")
+
+    def pending(home):
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        return {entry.name for entry in catalog_platforms.pending_entries(home)}
+
+    one, two = tmp_path / "one", tmp_path / "two"
+    tool = row("toolx", "tools")
+    publish(one, tool, row("chatone", "platform"), row("badpin", "platform", sha="a"))
+    publish(two, tool, row("chattwo", "platform"))
+    assert (pending(one), pending(two)) == ({"chatone"}, {"chattwo"})
+    publish(one, tool, row("chatone", "platform"), row("chatnew", "platform"))
+    assert pending(one) == {"chatone", "chatnew"}
+    assert "toolx" not in built
 
 
 def test_a_catalog_platform_whose_credentials_another_platform_serves_is_not_reported(tmp_path, monkeypatch):
@@ -457,7 +494,7 @@ def test_a_start_beside_the_background_default_install_says_it_connects_without_
     entry = entry_from_mapping({"name": name, "repo": "https://github.com/example/x", "sha": "a" * 40,
                                 "tier": "official", "default": True, "category": "platform",
                                 "capabilities": {"requires_env": [f"{name.upper()}_TOKEN"]}}, name)
-    monkeypatch.setattr(catalog, "load_catalog_live", lambda: [entry])
+    monkeypatch.setattr(catalog, "load_catalog_live", lambda category="": [entry])
     monkeypatch.setattr(default_plugins, "default_entries", lambda: [entry])
     monkeypatch.setattr(catalog_platforms, "_attempted", {})
     holder, signals = _start_busy_installer(tmp_path, home, name, default_pass=default_pass)
