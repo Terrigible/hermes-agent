@@ -39,7 +39,7 @@ _checkout_root = Path(__file__).resolve().parent.parent
 if str(_checkout_root) not in sys.path:
     sys.path.append(str(_checkout_root))
 
-from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot
+from cron.worker_bootstrap import WORKER_MARKER, finish_worker_boot, finish_worker_startup
 from hermes_constants import get_hermes_home, hermes_home_key
 from hermes_cli.observability.shared_metrics_gateway import note_cron_execution, note_cron_skipped
 from cron.env_settings import cron_env_setting
@@ -3749,6 +3749,7 @@ def _run_external_worker_payload(payload_path: Path, ack_path: Path) -> bool:
             # After the ack: a refusal settles the row, and the acknowledged waiter sees it finished.
             if not adopt_worker_fire_claim(job, execution_id):  # liveness follows the worker
                 return False
+            finish_worker_startup()
             old_external_execution = os.environ.get("_HERMES_CRON_EXTERNAL_WORKER")
             os.environ["_HERMES_CRON_EXTERNAL_WORKER"] = execution_id
             try:
