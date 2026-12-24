@@ -490,7 +490,9 @@ def run_backup(args) -> bool:
 
 def _run_backup_locked(args, hermes_root: Path) -> bool:
     """Write a full backup while the cross-process backup slot is held."""
-    from hermes_cli.backup_keep_host import ROUTINES_PAUSED_LINE, routine_stores, write_paused_routines
+    routines_paused = getattr(args, "routines_paused", False)
+    if routines_paused:  # a plain backup needs none of this, and it takes about a second to load
+        from hermes_cli.backup_keep_host import ROUTINES_PAUSED_LINE, routine_stores, write_paused_routines
     out_path = _resolve_backup_output_path(args.output)
     scan_started = time.monotonic()
     logger.info("backup phase=scan status=started")
@@ -516,12 +518,12 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
         logger.info("backup phase=archive status=progress completed=%d total=%d", i, file_count)
 
     with _atomic_output_path(out_path) as archive_path, BackupZipFile(archive_path) as zf:
-        jobs_files = routine_stores(files_to_add) if getattr(args, "routines_paused", False) else []
+        jobs_files = routine_stores(files_to_add) if routines_paused else []
         total_bytes = _write_zip_entries(
             zf, [entry for entry in files_to_add if entry not in jobs_files], out_path, on_progress=_progress,
             track_bytes=True, on_db_failure=lambda rel: errors.append(f"{rel}: SQLite safe copy failed"),
             on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"))
-        paused = write_paused_routines(zf, jobs_files, hermes_root, errors)
+        paused = write_paused_routines(zf, jobs_files, hermes_root, errors) if routines_paused else 0
         # External memory-provider state never includes ``.db`` files in practice, so no
         # SQLite snapshot is needed; _write_zip_file still drops a failed partial member.
         for abs_path, arcname in external_to_add:
@@ -557,7 +559,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
         pruned = _prune_prefixed_zips(out_path.parent, _RUN_BACKUP_PREFIX, keep, "backup")
         if pruned:
             print(f"  Pruned {pruned} older {_RUN_BACKUP_PREFIX}*.zip (keeping {keep}).")
-    if getattr(args, "routines_paused", False):  # last, so a status tail of the action carries it
+    if routines_paused:  # last, so a status tail of the action carries it
         print(f"\n{ROUTINES_PAUSED_LINE}{paused}")
     return not errors
 
