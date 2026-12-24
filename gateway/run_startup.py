@@ -1574,12 +1574,13 @@ class GatewayStartupMixin:
         """Post-connect wiring: services, boot notifications, startup restore, recovered watchers."""
         from gateway.run import _planned_restart_notification_pending, _restart_notification_pending
         from gateway.shutdown_flush import recover_gateway_pending
+        settled_at = time.monotonic() + 1.0
         await self._start_post_connect_services(connected_count)
         from hermes_cli.mem_trim import freeze_boot_heap  # later idle full collections skip the boot heap (#153727)
         freeze_boot_heap(reason="gateway boot")
-        # Let fresh adapters settle before lifecycle sends (helps Discord thread deliveries).
+        # Fresh adapters settle a second before lifecycle sends (helps Discord thread deliveries).
         if connected_count > 0:
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(max(0.0, settled_at - time.monotonic()))
         # Before _send_restart_notification() unlinks the marker: did we boot from a chat /restart?
         # One-shot signal for _is_stale_restart_redelivery.
         if _restart_notification_pending():
