@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import functools
 import json
 import logging
 import math
@@ -373,8 +374,8 @@ def _image_part_chars(part: dict[str, Any], image_cost: int) -> int:
 
 def _payload_chars(value: Any, image_cost: int) -> int:
     """``len(str(value))`` with image content parts priced at ``image_cost`` tokens each."""
-    if value is None:
-        return 0
+    if isinstance(value, str):  # first: nearly every node of a request is one
+        return len(value)
     if isinstance(value, dict):
         part_type = value.get("type")
         # JSON-Schema nodes may hold a sub-schema (``properties.type``) or a multi-type list
@@ -383,10 +384,10 @@ def _payload_chars(value: Any, image_cost: int) -> int:
             return _image_part_chars(value, image_cost)
         if part_type == "video_url":  # priced as the (at most 32) frames it stands for, never its base64 length
             return image_cost * 4 * 32
-        return sum(len(str(k)) + 6 + _payload_chars(v, image_cost) for k, v in value.items())
+        return sum([len(str(k)) + 6 + _payload_chars(v, image_cost) for k, v in value.items()])
     if isinstance(value, list):
-        return sum(_payload_chars(item, image_cost) for item in value) + 2 * len(value)
-    return len(str(value))
+        return sum([_payload_chars(item, image_cost) for item in value]) + 2 * len(value)
+    return 0 if value is None else len(str(value))
 
 
 def estimate_request_context_tokens(api_payload: Any) -> int:
@@ -395,11 +396,7 @@ def estimate_request_context_tokens(api_payload: Any) -> int:
     API, +``instructions``/``tools``); any other dict -> sum of its values. Images cost their learned price."""
     from agent.compaction.image_token_cost import current_image_token_cost
 
-    image_cost = current_image_token_cost()
-
-    def _chars(value: Any) -> int:
-        return _payload_chars(value, image_cost)
-
+    _chars = functools.partial(_payload_chars, image_cost=current_image_token_cost())
     if isinstance(api_payload, list):
         return sum(_chars(item) for item in api_payload) // 4
     if not isinstance(api_payload, dict):
