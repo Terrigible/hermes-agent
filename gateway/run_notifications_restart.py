@@ -1,4 +1,5 @@
-"""Restart-completion notices for GatewayRunner: the requester's "restarted" reply and its replay.
+"""Restart-completion notices for GatewayRunner: the requester's "restarted" reply, its replay, and the
+home channels' "online" notice.
 
 Split out of ``gateway/run_notifications.py``; ``GatewayNotificationsMixin`` inherits it, so these
 stay bound onto ``GatewayRunner`` through the MRO. ``gateway.run`` internals are imported lazily
@@ -25,7 +26,7 @@ from typing import Optional
 
 from agent.i18n import t
 from gateway.config import Platform
-from gateway.run_shutdown import _send_error, _send_failed
+from gateway.run_shutdown import _delivery_target_key, _notice_target_key, _send_error, _send_failed
 
 logger = logging.getLogger("gateway.run")
 
@@ -39,6 +40,17 @@ def _notice_expired(path) -> bool:
         return time.time() - path.stat().st_mtime > _RESTART_NOTICE_TTL_SECONDS
     except OSError:
         return True
+
+
+def _served_notice_target_key(profile: Optional[str], platform_value: str, chat_id, thread_id) -> tuple:
+    """Notice-dedupe key for one SERVED profile's home channel.
+
+    A secondary uses the ``<profile>:<platform>`` key convention the runtime status already
+    stamps in ``gateway_state.json``; the launch profile keeps the bare platform value so a
+    marker written before this change still matches its delivered targets.
+    """
+    return _notice_target_key(
+        platform_value if profile is None else f"{profile}:{platform_value}", chat_id, thread_id)
 
 
 class GatewayRestartNoticeMixin:
@@ -138,6 +150,49 @@ class GatewayRestartNoticeMixin:
             return None, keep
         logger.info("Sent restart notification to %s:%s", platform_str, chat_id)
         return (str(platform_str), str(chat_id), str(thread_id) if thread_id else None), False
+
+    async def _send_home_channel_startup_notifications(
+        self, *, skip_targets: Optional[set[tuple[str, str, Optional[str]]]] = None
+    ) -> set[tuple[str, str, Optional[str]]]:
+        """Notify EVERY served profile's configured home channels that the gateway is back online.
+
+        Best-effort, once per home CHAT — several served profiles can share one chat (a single
+        Telegram group for the whole host), and one host process restarting once owes that chat
+        one notice. Accounting stays per profile so the marker's owed set still discharges.
+        ``skip_targets`` lets startup avoid duplicate messages when a more specific restart
+        notification is queued for the same chat.
+        """
+        delivered: set[tuple[str, str, Optional[str]]] = set()
+        skipped = skip_targets or set()
+        message = t("gateway.startup.online")
+        targets = list(self._served_home_channel_transports())
+        # A chat already notified for ANOTHER profile is not notified again.
+        notified_chats = {
+            _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
+            for profile, platform, _cfg, home, _transport in targets
+            if _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id) in skipped
+        }
+        for profile, platform, platform_cfg, home, transport in targets:
+            if not platform_cfg.gateway_restart_notification:
+                logger.info(
+                    "Home-channel startup notification suppressed: %s has gateway_restart_notification=false",
+                    platform.value,
+                )
+                continue
+            target = _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id)
+            if target in skipped or target in delivered:
+                continue
+            chat = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
+            if chat in notified_chats:
+                delivered.add(target)
+                continue
+            if await self._send_home_channel_message(
+                platform, home, transport, message, "Home-channel startup notification failed for %s:%s: %s",
+            ):
+                notified_chats.add(chat)
+                delivered.add(target)
+                logger.info("Sent home-channel startup notification to %s:%s", platform.value, home.chat_id)
+        return delivered
 
     async def _replay_restart_notices(self) -> None:
         await self._send_restart_notification(replay=True)
