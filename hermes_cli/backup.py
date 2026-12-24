@@ -55,6 +55,7 @@ from hermes_cli.backup_restore import (
     _safe_restore_db,
     _set_config_path_value,
     _validate_backup_zip,
+    display_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -419,6 +420,12 @@ def _print_capped(header: str, lines: list[str], indent: str) -> None:
         print(f"{indent}... and {len(lines) - 10} more")
 
 
+def _logged_errors(errors: list[str]) -> str:
+    """``<path>: <error>`` entries for one log line: at most 10, as a broken tree can fail thousands in one run."""
+    shown = "; ".join(display_text(error) for error in errors[:10])
+    return f"{shown} (+{len(errors) - 10} more)" if len(errors) > 10 else shown
+
+
 # --- Backup ---
 
 _RUN_BACKUP_PREFIX = "hermes-backup-"
@@ -537,6 +544,8 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     zip_size = out_path.stat().st_size
     logger.info("backup phase=archive status=complete duration_ms=%.1f files=%d errors=%d bytes=%d",
                 elapsed * 1000, file_count, len(errors), zip_size)
+    if errors:
+        logger.warning("backup phase=archive status=incomplete errors=%d skipped=%s", len(errors), _logged_errors(errors))
     print(f"\nBackup {'incomplete' if errors else 'complete'}: {out_path}\n"
           f"  Files:       {file_count}\n"
           f"  Original:    {_format_size(total_bytes)}\n"
@@ -1914,11 +1923,6 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
 
     errors: list[str] = []
 
-    def _capped_errors() -> str:
-        # Cap the logged list: a broken tree can fail thousands of entries in one run.
-        shown = "; ".join(errors[:10])
-        return f"{shown} (+{len(errors) - 10} more)" if len(errors) > 10 else shown
-
     # Salvage name keeps an incomplete archive out of normal retention (otherwise the next
     # complete run would prune the last complete backups by count) and, because the partial is
     # published straight there, never clobbers a previous good backup at ``out_path``. A run where
@@ -1950,7 +1954,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
         return None
 
     if published is None:
-        logger.warning("Full-zip backup: every entry failed, nothing salvaged: %s", _capped_errors())
+        logger.warning("Full-zip backup: every entry failed, nothing salvaged: %s", _logged_errors(errors))
         return None
     zip_size = published.stat().st_size
     if published != out_path:
@@ -1958,7 +1962,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
             "automatic backup phase=archive status=incomplete duration_ms=%.1f files=%d errors=%d "
             "bytes=%d salvage=%s skipped=%s",
             (time.monotonic() - archive_started) * 1000, len(files_to_add), len(errors), zip_size,
-            salvage_path, _capped_errors())
+            salvage_path, _logged_errors(errors))
         return None
 
     logger.info("automatic backup phase=archive status=complete duration_ms=%.1f files=%d bytes=%d",
