@@ -678,9 +678,15 @@ def alias_duplicate_occurrence_wire_ids(messages: list[dict]) -> list[dict]:
             # Scope collision tracking to each assistant turn so cross-turn constant IDs
             # (already handled by _dedupe_tool_call_ids once a turn closes) are never renamed.
             raw_tcs = msg.get("tool_calls") or []
-            tcs_uids = ordered_tool_call_uids(raw_tcs, msg.get(TOOL_CALL_UIDS))
             run_end = tool_run_end(messages, msg_idx + 1)
             run = messages[msg_idx + 1:run_end]
+            if len(raw_tcs) == 1 and not any(is_projected_orphan(row) for row in run):
+                # One call has no sibling to collide with, and only a projected row is ever
+                # moved onto an unchanged call's ID. Most turns are this shape.
+                active_calls = None
+                out.append(msg)
+                continue
+            tcs_uids = ordered_tool_call_uids(raw_tcs, msg.get(TOOL_CALL_UIDS))
             g_vars, g_uids, g_pids, g_names, group_members, _, proj_assign = _run_ownership(
                 raw_tcs, tcs_uids, run,
             )
