@@ -29,6 +29,7 @@ from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_members import _write_zip_file, restore_sandbox_member, sandbox_db_copy, sandbox_location
 from hermes_cli.backup_sqlite import _safe_copy_db
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
+from hermes_cli.backup_zip import BackupZipFile
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.profiles_initialization import is_profile_staging
 from hermes_cli.import_record import protected_destination, record_plain_restore_start
@@ -517,8 +518,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
         print(f"  {i}/{file_count} files ...")
         logger.info("backup phase=archive status=progress completed=%d total=%d", i, file_count)
 
-    with _atomic_output_path(out_path) as archive_path, zipfile.ZipFile(
-            archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    with _atomic_output_path(out_path) as archive_path, BackupZipFile(archive_path) as zf:
         jobs_files = routine_stores(files_to_add) if getattr(args, "routines_paused", False) else []
         total_bytes = _write_zip_entries(
             zf, [entry for entry in files_to_add if entry not in jobs_files], out_path, on_progress=_progress,
@@ -1944,8 +1944,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
 
     archive_started = time.monotonic()
     try:
-        with _atomic_output_path(out_path, _publish_path) as archive_path, zipfile.ZipFile(
-                archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        with _atomic_output_path(out_path, _publish_path) as archive_path, BackupZipFile(archive_path) as zf:
             _write_zip_entries(
                 zf, files_to_add, out_path, on_db_failure=_db_failure, track_bytes=False,
                 on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"),
