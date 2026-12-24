@@ -86,3 +86,5 @@ def test_finished_run_is_recorded_when_the_tree_moves_after_the_body(tmp_path, m
     result = json.loads(proc.stdout.strip().splitlines()[-1])
     assert (result["processed"], result["last_status"], result["ledger"]) == (True, last_status, ledger), result
     assert not any("changed on disk" in (error or "") for error in result["errors"]), result
+    # Some tail steps swallow a failed import and only log it (closing a delivery incident).
+    assert not [name for name in result["moved"] if name.startswith("cron.")], result
