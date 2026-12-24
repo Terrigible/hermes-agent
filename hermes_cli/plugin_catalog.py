@@ -1121,18 +1121,13 @@ def _lookup_entry(name: str, data: Optional[dict[str, Any]]) -> Optional[PluginC
     return dataclasses.replace(shipped, shipped_fallback=True) if shipped else None
 
 
-def find_catalog_entry_for_user(
-    name: str, *, entries: Optional[list[PluginCatalogEntry]] = None,
-) -> Optional[PluginCatalogEntry]:
+def find_catalog_entry_for_user(name: str) -> Optional[PluginCatalogEntry]:
     """What a user typed (``hermes plugins install|info <name>``): the exact entry, else the one a bundled
     name that left core (``google_meet``) now names (``google-meet``)."""
     from hermes_cli.left_core_migration import legacy_plugin_alias
     alias = legacy_plugin_alias(name)
-    if entries is None:
-        data = _catalog_payload()
-        return _lookup_entry(name, data) or (_lookup_entry(alias, data) if alias else None)
-    return next((e for e in entries if e.name == name), None) or (
-        next((e for e in entries if e.name == alias), None) if alias else None)
+    data = _catalog_payload()
+    return _lookup_entry(name, data) or (_lookup_entry(alias, data) if alias else None)
 
 
 # ── Human summaries ──────────────────────────────────────────────────────────
