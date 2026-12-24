@@ -86,3 +86,25 @@ def finish_worker_startup() -> None:
 
     freeze_startup_heap()
     gc.enable()
+
+
+def register_owner_config_hooks() -> None:
+    """Register the bound profile's ``hooks:`` block (shell hooks + ``hooks.outbound``).
+
+    This process never ran gateway startup, so without it cron sessions silently lost those hooks
+    (#131764). Same helper the gateway uses per profile, but its module loads most of the gateway:
+    a profile that declares no hooks has nothing to register and skips it.
+    """
+    import logging
+
+    from hermes_cli.config import load_config_readonly
+
+    try:
+        if not load_config_readonly().get("hooks"):
+            return
+    except Exception:  # health: allow BLE001 -- the helper below reads it again and logs why it failed
+        logging.getLogger(__name__).debug("hooks config unreadable", exc_info=True)
+    from gateway.run_startup import GatewayStartupMixin
+
+    GatewayStartupMixin._register_config_hooks(
+        "Cron external worker: config hook registration failed", level=logging.WARNING)
