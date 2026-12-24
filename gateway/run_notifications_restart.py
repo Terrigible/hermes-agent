@@ -22,6 +22,8 @@ import contextvars
 import json
 import logging
 import time
+from contextlib import nullcontext
+from itertools import starmap
 from typing import Optional
 
 from agent.i18n import t
@@ -162,16 +164,18 @@ class GatewayRestartNoticeMixin:
         ``skip_targets`` lets startup avoid duplicate messages when a more specific restart
         notification is queued for the same chat.
         """
+        from gateway.run import _async_profile_runtime_scope
         delivered: set[tuple[str, str, Optional[str]]] = set()
         skipped = skip_targets or set()
         message = t("gateway.startup.online")
-        targets = list(self._served_home_channel_transports())
+        targets = list(self._served_home_channel_transports())  # ty: ignore[missing-attribute]  # GatewayRunner mixin
         # A chat already notified for ANOTHER profile is not notified again.
         notified_chats = {
             _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
             for profile, platform, _cfg, home, _transport in targets
             if _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id) in skipped
         }
+        chats: dict[tuple, list[tuple]] = {}
         for profile, platform, platform_cfg, home, transport in targets:
             if not platform_cfg.gateway_restart_notification:
                 logger.info(
@@ -180,18 +184,28 @@ class GatewayRestartNoticeMixin:
                 )
                 continue
             target = _served_notice_target_key(profile, platform.value, home.chat_id, home.thread_id)
-            if target in skipped or target in delivered:
-                continue
-            chat = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
-            if chat in notified_chats:
+            if target not in skipped:
+                chat = _delivery_target_key(platform.value, home.chat_id, home.thread_id, profile=profile)
+                chats.setdefault(chat, []).append((target, profile, platform, home, transport))
+
+        async def notify(chat: tuple, owed: list[tuple]) -> None:
+            """One chat's targets in turn: the first bot that reaches it settles the ones after it."""
+            for target, profile, platform, home, transport in owed:
+                if chat not in notified_chats:
+                    profile_home = (self._served_profile_homes or {}).get(profile) if profile else None  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                    async with _async_profile_runtime_scope(profile_home) if profile_home else nullcontext():
+                        if not await self._send_home_channel_message(  # ty: ignore[missing-attribute]  # GatewayRunner mixin
+                            platform, home, transport, message, "Home-channel startup notification failed for %s:%s: %s",
+                        ):
+                            continue
+                    notified_chats.add(chat)
+                    logger.info("Sent home-channel startup notification to %s:%s", platform.value, home.chat_id)
                 delivered.add(target)
-                continue
-            if await self._send_home_channel_message(
-                platform, home, transport, message, "Home-channel startup notification failed for %s:%s: %s",
-            ):
-                notified_chats.add(chat)
-                delivered.add(target)
-                logger.info("Sent home-channel startup notification to %s:%s", platform.value, home.chat_id)
+
+        # Inbound stays queued until the boot pass ends, so its cost is the slowest chat, not their sum.
+        for result in await asyncio.gather(*starmap(notify, chats.items()), return_exceptions=True):
+            if isinstance(result, BaseException):  # a profile scope that would not open; its chat stays owed
+                logger.warning("Home-channel startup notification failed", exc_info=result)
         return delivered
 
     async def _replay_restart_notices(self) -> None:
