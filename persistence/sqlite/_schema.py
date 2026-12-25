@@ -37,7 +37,8 @@ from ._schema_ddl import (
     DEFERRED_INDEX_SQL, FTS_REBUILD_DEFERRAL_KEY, READER_OPTIONAL_COLUMNS,
     FTS_SQL, FTS_STALE_KEY, FTS_STORAGE_VERSION, FTS_TRIGRAM_SQL, LEGACY_FTS_SQL, LEGACY_FTS_TRIGRAM_SQL,
     SCHEMA_SQL, SCHEMA_VERSION, _FTS5_SHADOW_SUFFIXES, _non_continuation_child_sql, _FTS_TRIGGERS, _drop_orphan_fts_shadow_tables,
-    SESSIONS_LIST_REVISION_SQL, create_state_meta_value_indexes,
+    SESSIONS_LIST_REVISION_SQL, begin_if_store_is_empty, create_state_meta_value_indexes, run_ddl_script, store_is_empty,
+    _execute_ddl_script_transactional,
     _ephemeral_child_sql, _first_segments_not_marked_with_their_parent, _sql_json_extract, base_index_recognised,
     base_source_view_is_stale, fts_layout_current, fts_layout_drift, fts_trigram_session_sql,
 )
@@ -391,18 +392,6 @@ def _execute_ddl_skipping_settled_triggers(cursor: sqlite3.Cursor, ddl: str) -> 
         cursor.execute(current)
     if statement.strip():
         raise sqlite3.OperationalError("incomplete DDL statement")
-
-
-def _execute_ddl_script_transactional(cursor: sqlite3.Cursor, ddl: str) -> None:
-    """Execute a DDL script without ``executescript``'s implicit commit."""
-    statement = ""
-    for line in ddl.splitlines():
-        statement += line + "\n"
-        if sqlite3.complete_statement(statement):
-            cursor.execute(statement)
-            statement = ""
-    if statement.strip():
-        raise sqlite3.OperationalError("incomplete FTS DDL statement")
 
 
 def _migrate_misaligned_fts_source(holder: StoreHolder, cursor: sqlite3.Cursor, *, legacy: bool) -> None:
@@ -1073,7 +1062,10 @@ def _init_schema(holder: StoreHolder, *, for_fts_repair: bool = False):
     if conn is None:
         raise sqlite3.ProgrammingError(f"SessionDB for {holder.db_path} is closed")
     cursor = conn.cursor()
-    cursor.executescript(SCHEMA_SQL)
+    if store_is_empty(cursor):  # cached here: slow work the write lock must not cover
+        _parse_schema_columns(SCHEMA_SQL, holder.db_path.parent)
+    begin_if_store_is_empty(cursor)  # ends at the commit below; a failed open closes the connection
+    run_ddl_script(cursor, SCHEMA_SQL)
     # Before the table rebuilds below: renaming a table re-parses every trigger, and the retired
     # index's triggers name a tokenizer this process cannot load.
     if drop_retired_cjk_index(cursor):
@@ -1496,7 +1488,7 @@ def _init_fts(holder: StoreHolder, cursor: sqlite3.Cursor) -> None:
 
         if base_triggers_missing:
             # The authority covers the whole first-publication sequence, not merely the final rebuild.
-            # ``executescript`` commits DDL statement-by-statement, so acquiring after ensure exposed a
+            # On an existing store ``executescript`` commits DDL statement-by-statement, so acquiring after ensure exposed a
             # partially initialized FTS family while another opener held the rebuild lock.
             _run_admitted_startup_rebuild(holder, cursor, ensure_and_rebuild)
         else:
@@ -1665,7 +1657,7 @@ def _ensure_fts_schema(holder: StoreHolder, cursor: sqlite3.Cursor, table_name: 
         return False
     try:
         # Run even when the table exists: recreates triggers a no-FTS5 runtime dropped.
-        cursor.executescript(ddl)
+        run_ddl_script(cursor, ddl)
         return True
     except sqlite3.OperationalError as exc:
         if not _is_fts5_unavailable_error(exc):

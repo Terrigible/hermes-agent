@@ -1234,3 +1234,41 @@ def _drop_orphan_fts_shadow_tables(cursor: sqlite3.Cursor, families: Sequence[st
         )
         repaired.append(family)
     return repaired
+
+
+def store_is_empty(cursor: sqlite3.Cursor) -> bool:
+    return bool(cursor.execute("SELECT NOT EXISTS (SELECT 1 FROM sqlite_master)").fetchone()[0])
+
+
+def begin_if_store_is_empty(cursor: sqlite3.Cursor) -> None:
+    """Open a write transaction when the store has no schema yet, so its whole creation is one commit.
+
+    Statement by statement a new store costs about 90 commits, each an fsync under the default
+    ``synchronous=FULL``, and a crash or a sibling's open can meet a half-created schema. An existing store
+    keeps separate commits: its open must not take the write lock when nothing needs changing."""
+    if cursor.connection.in_transaction or not store_is_empty(cursor):
+        return
+    cursor.execute("BEGIN IMMEDIATE")
+    if not store_is_empty(cursor):  # another opener created it while we waited for the lock
+        cursor.connection.rollback()
+
+
+def run_ddl_script(cursor: sqlite3.Cursor | sqlite3.Connection, ddl: str) -> None:
+    """``executescript``, except inside a caller's transaction, which its implicit COMMIT would end."""
+    conn = cursor if isinstance(cursor, sqlite3.Connection) else cursor.connection
+    if conn.in_transaction:
+        _execute_ddl_script_transactional(cursor, ddl)
+    else:
+        cursor.executescript(ddl)
+
+
+def _execute_ddl_script_transactional(cursor: sqlite3.Cursor | sqlite3.Connection, ddl: str) -> None:
+    """Execute a DDL script without ``executescript``'s implicit commit."""
+    statement = ""
+    for line in ddl.splitlines():
+        statement += line + "\n"
+        if sqlite3.complete_statement(statement):
+            cursor.execute(statement)
+            statement = ""
+    if statement.strip():
+        raise sqlite3.OperationalError("incomplete FTS DDL statement")
