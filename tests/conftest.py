@@ -285,6 +285,7 @@ from tests._fixtures.hermes_home import hermes_home  # fixture registers here
 from tests._fixtures.model_peer import model_peer  # fixture registers here
 from tests._fixtures.platform_gating import _platforms_gate_reason, _reject_contradictory_platform_marks
 from tests._fixtures.pooled_hooks import (
+    begin_pooled_report,
     flush_pooled_report,
     maybe_shuffle_items,
     record_collected_items,
@@ -314,6 +315,17 @@ def pytest_runtest_logreport(report):
 
 def pytest_collectreport(report):
     record_collectreport(report)
+
+
+def pytest_sessionstart(session):
+    begin_pooled_report()
+
+
+def pytest_collection_finish(session):
+    # These options run no test, so no file owes a result.
+    opts = session.config.option
+    lists_only = opts.collectonly or opts.showfixtures or opts.show_fixtures_per_test
+    record_collected_items([] if lists_only else session.items)
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -1546,7 +1558,6 @@ def pytest_collection_modifyitems(config, items):
 
     if _wal_is_usable():
         maybe_shuffle_items(items)
-        record_collected_items(items)
         return
 
     reason = (
@@ -1558,7 +1569,6 @@ def pytest_collection_modifyitems(config, items):
         if item.get_closest_marker(_REQUIRES_WAL_MARK) is not None:
             item.add_marker(skip_marker)
     maybe_shuffle_items(items)
-    record_collected_items(items)
 
 
 @pytest.fixture(autouse=True)

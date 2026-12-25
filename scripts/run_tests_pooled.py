@@ -129,6 +129,11 @@ def needs_isolation(path: Path, repo_root: Path) -> bool:
     rel = _rel_posix(path, repo_root)
     if rel in ISOLATED_FILES:
         return True
+    # Only tests/conftest.py writes the report that proves a pooled file finished,
+    # and it names files by their normalized path.
+    parts = rel.split("/")
+    if parts[0] != "tests" or ".." in parts:
+        return True
     try:
         text = path.read_text(encoding="utf-8-sig", errors="replace")
     except OSError:
@@ -321,56 +326,47 @@ def _entry_failed(entry: dict[str, Any]) -> bool:
 
 
 def _entry_unfinished(entry: dict[str, Any]) -> bool:
-    collected = int(entry.get("collected", 0) or 0)
-    if collected <= 0:
+    """True when fewer tests completed teardown than the file collected."""
+    return int(entry.get("finished", 0) or 0) < int(entry.get("collected", 0) or 0)
+
+
+def session_ended_early(report_file: Path) -> bool:
+    """True when a pytest process that exited 0 left tests unrun (``os._exit(0)``, ``pytest.exit(returncode=0)``).
+
+    The report is empty from session start to session finish. No report means the hooks never
+    loaded (``--noconftest``, a file outside ``tests/``), so only the exit status can tell.
+    """
+    if not report_file.is_file():
         return False
-    completed = sum(
-        int(entry.get(k, 0) or 0)
-        for k in ("passed", "failed", "errors", "skipped", "xfailed", "xpassed")
-    )
-    return completed < collected
+    return not report_file.stat().st_size or any(map(_entry_unfinished, _load_batch_report(report_file).values()))
 
 
 def _split_batch_outcomes(
-    runner_mod: Any,
     batch: list[Path],
     rc: int,
-    output: str,
     report: dict[str, dict[str, Any]],
-    wall: float,
     repo_root: Path,
 ) -> tuple[list[FileOutcome], list[Path]]:
-    """Classify batch files into ``(clean_passed, needs_check_or_failed)``."""
+    """Classify batch files into ``(clean_passed, needs_check_or_failed)``.
+
+    Exit status 0 is no evidence for a file: a test can end the process with it
+    before the later files run. Only a complete report entry passes a file.
+    """
     passed_rows: list[FileOutcome] = []
     failed_files: list[Path] = []
-    if report:
-        for fpath in batch:
-            rel = _rel_posix(fpath, repo_root)
-            ent = report.get(rel)
-            if ent is None:
-                if rc == 0:
-                    passed_rows.append(FileOutcome(fpath, 0, "", {}, wall / max(1, len(batch))))
-                else:
-                    failed_files.append(fpath)
-            elif _entry_failed(ent) or (rc != 0 and _entry_unfinished(ent)):
-                failed_files.append(fpath)
-            else:
-                passed_rows.append(
-                    FileOutcome(fpath, 0, "", _entry_to_summary(ent), float(ent.get("duration_s", 0.0)))
-                )
-        if rc != 0 and not failed_files:
-            # Session exited non-zero after every file's reported tests passed (e.g.
-            # session-teardown error): drop clean rows so no file is counted twice.
-            return [], list(batch)
-        return passed_rows, failed_files
-
-    parsed = runner_mod._parse_pytest_summary(output)
-    per_file_wall = wall / max(1, len(batch))
-    if rc == 0:
-        for idx, fpath in enumerate(batch):
-            passed_rows.append(FileOutcome(fpath, 0, "", parsed if idx == 0 else {}, per_file_wall))
-        return passed_rows, []
-    return [], list(batch)
+    for fpath in batch:
+        ent = report.get(_rel_posix(fpath, repo_root))
+        if ent is None or _entry_failed(ent) or _entry_unfinished(ent):
+            failed_files.append(fpath)
+        else:
+            passed_rows.append(
+                FileOutcome(fpath, 0, "", _entry_to_summary(ent), float(ent.get("duration_s", 0.0)))
+            )
+    if rc != 0 and not failed_files:
+        # Session exited non-zero after every file's reported tests passed (e.g.
+        # session-teardown error): drop clean rows so no file is counted twice.
+        return [], list(batch)
+    return passed_rows, failed_files
 
 
 def _handle_failed_batch_files(
@@ -387,6 +383,8 @@ def _handle_failed_batch_files(
     strict_pooled: bool,
 ) -> list[FileOutcome]:
     """Fail immediately on kills/timeouts/strict/zero-retries, else retry solo."""
+    if batch_rc == 0:
+        batch_output = f"(pooled pytest exited 0 before every file finished)\n{batch_output}"
     killed = _is_killed_or_timed_out(batch_rc)
     if killed or args.file_retries <= 0 or strict_pooled:
         results: list[FileOutcome] = []
@@ -449,7 +447,10 @@ def execute_pooled_work(
     shuffle_seed = str(shuffle_raw) if shuffle_raw else None
     strict_pooled = bool(getattr(args, "strict_pooled", False))
 
-    isolated, batches = plan_pooled_batches(files, durations, repo_root, batch_size=batch_size)
+    if "--noconftest" in pytest_passthrough:
+        isolated, batches = files, []  # no conftest, no report to split a batch by
+    else:
+        isolated, batches = plan_pooled_batches(files, durations, repo_root, batch_size=batch_size)
     print(
         f"Pooled mode: {len(batches)} batches ({len(files) - len(isolated)} files, batch_size={batch_size}) "
         f"+ {len(isolated)} isolated files with -j {args.jobs}"
@@ -464,7 +465,7 @@ def execute_pooled_work(
             _, rc, out, report, wall = _run_one_batch(
                 runner_mod, batch, pytest_passthrough, repo_root, batch_timeout, shuffle_seed,
             )
-            passed_rows, failed_files = _split_batch_outcomes(runner_mod, batch, rc, out, report, wall, repo_root)
+            passed_rows, failed_files = _split_batch_outcomes(batch, rc, report, repo_root)
             rows = list(passed_rows)
             if failed_files:
                 rows.extend(
