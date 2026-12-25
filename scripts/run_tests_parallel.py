@@ -68,6 +68,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 # The CI lane selector owns the platforms() spec resolver; share it so the
 # "skipped on this host" note and the lanes can never disagree.
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from scripts import run_tests_pooled
 from scripts.ci.list_os_marked_tests import gated_specs, spec_hosts
 from scripts.run_tests import slots
 from scripts.run_tests.split import plan_chunks
@@ -694,6 +695,9 @@ def _run_one_file_once(
     # parent's cleanup of ``temproot`` removes them too instead of leaving them in /tmp.
     env["TMPDIR"] = temproot
     env[slots.WORKER_SLOT_ENV] = "1"
+    report_file = Path(temproot) / "pooled-report.json"
+    env["HERMES_TEST_POOLED_REPORT"] = str(report_file)
+    ended_early = False
 
     subproc_start = time.monotonic()
     proc, pgid = start_pytest(file, pytest_args, repo_root, env, _runner_scratch_root())
@@ -723,6 +727,7 @@ def _run_one_file_once(
         _kill_tree(proc, pgid=pgid)
 
         output +=  "\n"
+        ended_early = rc in (0, 5) and run_tests_pooled.session_ended_early(report_file)
     finally:
         _kill_detached_leftovers(temproot)
         # Delete the temp root for this attempt. Nothing reads it after the
@@ -731,6 +736,9 @@ def _run_one_file_once(
         # behind; make them writable and retry instead of skipping them.
         _rmtree_force(temproot)
 
+    if ended_early:
+        output = f"(pytest exited {rc} before its tests finished)\n{output}"
+        rc = 1
     if rc not in (0, 5) and not output.strip():
         output = f"pytest child exited {rc} (0x{rc & 0xffffffff:08x}) with no output: {file}\n"
     elif rc > 1 and rc not in (5, 124):
@@ -1421,9 +1429,6 @@ def _dispatch_suite_work(
 ) -> None:
     """Execute *files* via pooled batches when ``--pooled`` is on, else per-file."""
     if getattr(args, "pooled", False) and len(files) > 1:
-        if str(repo_root / "scripts") not in sys.path:
-            sys.path.insert(0, str(repo_root / "scripts"))
-        import run_tests_pooled  # type: ignore[import-not-found]
         run_tests_pooled.execute_pooled_work(
             sys.modules[__name__], files, args, pytest_passthrough, repo_root, record_result,
         )
