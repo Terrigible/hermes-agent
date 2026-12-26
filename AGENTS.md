@@ -140,9 +140,9 @@ per variant and a name → variant table (`terminal_backends/`, its table still 
 - **A new config key or slash command ships with its docs** (`tests/ci/test_docs_drift.py`).
 - **Commits and PRs:** search open and merged PRs first; rebase onto `main` before merging (a squash
   from a stale branch silently reverts newer fixes); 1–2 invariant tests per fix, red on the base.
-- **Tests:** always `scripts/run_tests.sh`, never bare `pytest`; behaviour contracts, never
-  change-detectors or source-reading tests; OS-specific code runs on that OS via
-  `@pytest.mark.platforms(...)`, never by faking `sys.platform`; never write to `~/.hermes/`.
+- **Tests:** use `scripts/run_tests.sh`, never bare `pytest`. Prefer `--pooled` for broad unit runs.
+  Test behaviour contracts. No change-detectors or source-reading tests. Use
+  `@pytest.mark.platforms(...)` on the real OS. Never fake `sys.platform` or write to `~/.hermes/`.
 
 ## Routing Table
 
