@@ -38,6 +38,8 @@ def test_idle_reaper_shutdown_wakes_the_timer_and_allows_restart(monkeypatch):
             wakeups.append(stopped)
             return stopped
 
+    # A previous pooled test can leave the reaper waiting on the original event.
+    tt._stop_cleanup_thread()
     monkeypatch.setattr(tt, "_cleanup_stop", SweepTimer())
     monkeypatch.setattr(tt, "_get_env_config", lambda: {"lifetime_seconds": 300})
     monkeypatch.setattr(tt, "_cleanup_inactive_envs", sweeps.append)
