@@ -3,15 +3,23 @@ from pathlib import Path
 import os
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import pytest
 
 
+@pytest.fixture
+def pooled_case_dir():
+    # Only files under tests/ load the reporting hooks required for pooling.
+    with TemporaryDirectory(dir=Path(__file__).resolve().parents[1], prefix=".pool-") as directory:
+        yield Path(directory)
+
+
 @pytest.mark.platforms("posix")
 @pytest.mark.parametrize("flags, pooled", [([], True), (["--no-pooled"], False)])
-def test_shell_reports_the_mode_used_by_pytest(tmp_path, flags, pooled):
+def test_shell_reports_the_mode_used_by_pytest(tmp_path, pooled_case_dir, flags, pooled):
     """The CI environment and its CLI override must agree with actual process sharing."""
-    cases = [tmp_path / f"test_worker_{i}.py" for i in range(2)]
+    cases = [pooled_case_dir / f"test_worker_{i}.py" for i in range(2)]
     for case in cases:
         case.write_text(
             "import os\nfrom pathlib import Path\n"
