@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Iterator
+from itertools import islice
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -30,6 +31,29 @@ def _clean_rel_parts(path: str) -> Optional[list[str]]:
 def _entry_provider(entry: dict) -> str:
     """Normalized ``extra.provider`` label of a raw index entry."""
     return str((entry.get("extra") or {}).get("provider", "")).lower()
+
+
+def _index_match_rank(entry: dict, query: str, *, search_text: bool) -> int | None:
+    name = entry["name"].lower()
+    if name == query:
+        return 0
+    if name.startswith(query):
+        return 1
+    provider = _entry_provider(entry)
+    if provider == query:
+        return 2
+    if query in name or query in provider:
+        if query in name.split() or query in provider.split():
+            return 3
+        return 4 if query in name else 5
+    if not search_text:
+        return None
+
+    # Keep field boundaries searchable for phrases, but skip building this string
+    # when the name or provider has already established the best possible rank.
+    text = " ".join((name, entry.get("description", ""), " ".join(entry.get("tags", ())),
+                     entry.get("identifier", ""), provider))
+    return 5 if query in text.lower() else None
 
 
 class OptionalSkillSource(SkillSource):
@@ -330,31 +354,32 @@ class HermesIndexSource(SkillSource):
         index order as tiebreaker — a raw break-at-limit slice buried the most relevant skills.
         Provider filters narrow the catalog before ranking and limiting."""
         skills = self._skills()
+        if not skills or limit == 0:
+            return []
         want = provider_filter.strip().lower()
         if want:
-            skills = [s for s in skills if _entry_provider(s) == want]
-        if not skills:
-            return []
+            matches = (s for s in skills if _entry_provider(s) == want)
+            # Browse already follows catalog order, so stop after the requested page.
+            if not query.strip() and limit is not None and 0 < limit < len(skills):
+                return [self._to_meta(s) for s in islice(matches, limit)]
+            skills = list(matches)
         if not query.strip():
             return [self._to_meta(s) for s in skills[:limit]]  # featured / index order
         query_lower = query.lower()
-        scored: list[tuple[int, int, dict]] = []
-        for i, s in enumerate(skills):
-            name = str(s.get("name", "")).lower()
-            provider = _entry_provider(s)
-            haystack = " ".join([
-                name, str(s.get("description", "")).lower(), " ".join(str(t).lower() for t in s.get("tags", [])),
-                str(s.get("identifier", "")).lower(), provider,
-            ])
-            if query_lower not in haystack:
-                continue
-            ranks = (
-                name == query_lower, name.startswith(query_lower), provider == query_lower,
-                query_lower in name.split() or query_lower in provider.split(), query_lower in name, True,
-            )
-            scored.append((ranks.index(True), i, s))
-        scored.sort(key=lambda x: (x[0], x[1]))
-        return [self._to_meta(s) for _, _, s in scored[:limit]]
+        # Index order breaks ties, so later matches in a full rank cannot make the page.
+        cap = limit if limit is not None and limit > 0 else len(skills)
+        ranks: list[list[dict]] = [[] for _ in range(6)]
+        kept = 0
+        for entry in skills:
+            # Only name and provider matches can improve a full page.
+            rank = _index_match_rank(entry, query_lower, search_text=kept < cap)
+            if rank is not None and len(ranks[rank]) < cap:
+                ranks[rank].append(entry)
+                kept += 1
+                if len(ranks[0]) == cap:
+                    break
+        ordered = [entry for group in ranks for entry in group]
+        return [self._to_meta(entry) for entry in ordered[:limit]]
 
     def fetch(self, identifier: str) -> Optional[SkillBundle]:
         """Fetch via the index's ``resolved_github_id`` (skipping the whole

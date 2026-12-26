@@ -113,12 +113,12 @@ _PLACEHOLDER_ENV = (
 )
 
 def _non_exportable_entries(directory: str, contents: list) -> set:
-    """Entries under *directory* that must never be copied out of a profile: bytecode caches,
-    ``*.sock``/``*.tmp`` names, and anything that is not a regular file, directory, or symlink.
-    :func:`shutil.copytree` cannot copy special files, so a single live Unix socket without a
-    ``.sock`` name (or a FIFO, or a device node) would abort the whole export or clone with
-    ``[Errno 6] No such device or address``. Symlinks survive — copytree recreates them."""
+    """Skip disposable caches and special files when cloning or exporting. One socket,
+    FIFO or device node can abort ``shutil.copytree`` with ``[Errno 6] No such device or
+    address``. Keep symlinks because copytree recreates them."""
     ignored: set = set()
+    if "index-cache" in contents and Path(directory).parts[-2:] == ("skills", ".hub"):
+        ignored.add("index-cache")  # Shared catalog and profile-specific search results.
     for entry in contents:
         if entry == "__pycache__" or entry.endswith((".sock", ".tmp", ".pyc", ".pyo")):
             ignored.add(entry)

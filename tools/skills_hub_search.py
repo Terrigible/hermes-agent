@@ -2,7 +2,7 @@
 with ``If-None-Match``, stale-fallback), the source router, and parallel/unified
 search across source adapters.
 
-Hub state (cache dir, ``TapsManager``) is read from ``tools/skills_hub.py`` at call time.
+Only the public index is shared across profiles under one Hermes root.
 """
 
 from __future__ import annotations
@@ -10,22 +10,36 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
+from concurrent.futures import FIRST_COMPLETED, wait
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Optional
 from urllib.parse import urlsplit
 
 import httpx
 
+from agent.daemon_pool import DaemonThreadPoolExecutor
+from agent.deadline import DeadlineExpired
+from hermes_constants import PROFILE_ID_RE, get_hermes_home, named_profile_is_live, profile_layout_root
 from tools import skills_hub_http
+from tools.skill_revocation import SkillRevoked
+from tools.skills_hub import TapsManager, _hub_file_lock, _index_cache_dir, _read_json_if_fresh
 from tools.skills_hub_clawhub import ClawHubSource
 from tools.skills_hub_github import GitHubAuth, GitHubSource, _filter_results_by_provider, _provider_filter_of
-from tools.skills_hub_models import SkillMeta, SkillSource, TRUST_RANK, _dedupe_by_trust, hub
+from tools.skills_hub_models import SkillMeta, SkillSource, TRUST_RANK, _dedupe_by_trust
 from tools.skills_hub_official import HermesIndexSource, OptionalSkillSource
 from tools.skills_hub_skillssh import SkillsShSource
 from tools.skills_hub_sources import BrowseShSource, LobeHubSource, UrlSource, WellKnownSkillSource
 from utils import atomic_json_write, atomic_write_bytes, read_json_or_empty
+
+# The OpenAI SDK's native JSON parser is normally preloaded by agent.jiter_preload.
+try:
+    import jiter
+except (ImportError, OSError):
+    jiter = None
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("tools.skills_hub")
@@ -37,10 +51,16 @@ HERMES_INDEX_URLS = (
     "https://hermes-agent.nousresearch.com/docs/api/skills-index.json",
 )
 HERMES_INDEX_TTL = 6 * 3600  # 6 hours
+_INDEX_HTTP_TIMEOUT = 15.0
+_INDEX_RETRY_SECONDS = 60
+_INDEX_PATH = Path("skills", ".hub", "index-cache", "hermes-index.json")
+_INDEX_LOCK_HOLDER = threading.local()
 
 
 def _hermes_index_cache_file() -> Path:
-    return hub()._index_cache_dir() / "hermes-index.json"
+    # Reuse the default profile's existing file under the guarded .hub tree.
+    # Never share the directory itself: other entries can come from private taps.
+    return profile_layout_root(get_hermes_home()) / _INDEX_PATH
 
 
 @dataclass(frozen=True)
@@ -52,46 +72,16 @@ class _Validator:
     sha256: str
 
 
-def _read_validator(path: Path, body: bytes) -> _Validator | None:
-    raw = read_json_or_empty(path.with_suffix(".confirmed.json"))
-    url, etag, at = raw.get("url"), raw.get("etag"), raw.get("at")
-    if url not in HERMES_INDEX_URLS or not isinstance(at, (int, float)):
-        return None
-    if not isinstance(etag, str) or not etag or etag == "*" or not etag.isascii():
-        return None
-    # Another process can replace either file. Hash the bytes we parsed, not a second read of the path.
-    digest = hashlib.sha256(body).hexdigest()
-    return _Validator(url, etag, at, digest) if raw.get("sha256") == digest else None
-
-
-def _write_confirmed(path: Path, url: str, etag: str, digest: str) -> None:
-    try:
-        atomic_json_write(path.with_suffix(".confirmed.json"), {
-            "url": url, "etag": etag, "at": time.time(), "sha256": digest,
-        })
-    except OSError as exc:
-        logger.debug("Hermes index confirmation write failed: %s", exc)
-
-
 @dataclass(frozen=True)
 class _DiskCopy:
+    path: Path
     body: dict
-    mtime: float
+    confirmed_at: float
     validator: _Validator | None
 
-
-def _read_index(path: Path) -> _DiskCopy | None:
-    try:
-        mtime = path.stat().st_mtime
-        body = path.read_bytes()
-        data = json.loads(body)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or "skills" not in data:
-        return None
-    # A recent download needs neither a sidecar read nor a hash of the whole index.
-    validator = _read_validator(path, body) if time.time() - mtime > HERMES_INDEX_TTL else None
-    return _DiskCopy(data, mtime, validator)
+    @property
+    def fresh(self) -> bool:
+        return time.time() - self.confirmed_at <= HERMES_INDEX_TTL
 
 
 @dataclass(frozen=True)
@@ -107,37 +97,244 @@ class _Unchanged:
     """A 304 to the ETag sent: the cached index is still that URL's current one."""
 
 
-def _load_hermes_index() -> Optional[dict]:
-    """Fetch the centralized skills index (rebuilt daily) from the first of
-    HERMES_INDEX_URLS that answers, cached locally for HERMES_INDEX_TTL. A stale
-    copy is revalidated with the ETag of the URL that served it; when every URL
-    fails, serve the stale cache.
-    """
-    path = _hermes_index_cache_file()
-    copy = _read_index(path)
-    validator = copy.validator if copy else None
-    if copy and time.time() - (validator.at if validator else copy.mtime) <= HERMES_INDEX_TTL:
-        return copy.body
-    cached = copy.body if copy else None
-    # Each host issues its own ETags, so a validator goes back only to the URL that issued it.
-    etags = {validator.url: validator.etag} if validator else {}
-    outcome = next((o for url in HERMES_INDEX_URLS if (o := _fetch_hermes_index(url, etags.get(url, ""))) is not None), None)
-    if isinstance(outcome, _Unchanged) and validator:
-        _write_confirmed(path, validator.url, validator.etag, validator.sha256)
-        return cached
-    if not isinstance(outcome, _Changed):
-        return cached
+def _read_validator(path: Path) -> _Validator | None:
+    raw = read_json_or_empty(path.with_suffix(".confirmed.json"))
+    url, etag, at = raw.get("url"), raw.get("etag"), raw.get("at")
+    if url not in HERMES_INDEX_URLS or not isinstance(at, (int, float)):
+        return None
+    if not isinstance(etag, str) or not etag or etag == "*" or not etag.isascii():
+        return None
+    digest = raw.get("sha256")
+    return _Validator(url, etag, at, digest) if isinstance(digest, str) else None
+
+
+def _write_confirmed(path: Path, url: str, etag: str, digest: str) -> bool:
     try:
-        body = json.dumps(outcome.body).encode()
-        atomic_write_bytes(path, body)
-        _write_confirmed(path, outcome.url, outcome.etag, hashlib.sha256(body).hexdigest())
+        atomic_json_write(path.with_suffix(".confirmed.json"), {
+            "url": url, "etag": etag, "at": time.time(), "sha256": digest,
+        })
     except OSError as exc:
-        logger.debug("Hermes index cache write failed: %s", exc)
+        logger.debug("Hermes index confirmation write failed: %s", exc)
+        return False
+    return True
+
+
+_OPTIONAL_STRING = (str, type(None))
+
+
+def _valid_catalog_entry(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    name = entry.get("name")
+    if not isinstance(name, str) or not name.strip():
+        return False
+    if not (isinstance(entry.get("identifier", ""), str)
+            and isinstance(entry.get("description", ""), str)
+            and isinstance(entry.get("source", ""), str)
+            and isinstance(entry.get("trust_level", ""), str)
+            and isinstance(entry.get("repo"), _OPTIONAL_STRING)
+            and isinstance(entry.get("path"), _OPTIONAL_STRING)
+            and isinstance(entry.get("resolved_github_id"), _OPTIONAL_STRING)):
+        return False
+    if "extra" in entry and not isinstance(entry["extra"], dict):
+        return False
+    if "tags" not in entry:
+        return True
+    tags = entry["tags"]
+    if not isinstance(tags, list):
+        return False
+    for tag in tags:
+        if not isinstance(tag, str):
+            return False
+    return True
+
+
+def _as_catalog(data: object) -> Optional[dict]:
+    """Tolerate bad upstream metadata without replacing a good index with a fragment."""
+    if not isinstance(data, dict):
+        return None
+    skills = data.get("skills")
+    if not isinstance(skills, list) or not skills:
+        return None
+    valid = [entry for entry in skills if _valid_catalog_entry(entry)]
+    # Losing a majority of the advertised catalog suggests a broken feed or incompatible format.
+    count = data.get("skill_count", len(skills))
+    if type(count) is not int:
+        count = 0
+    if len(valid) * 2 < max(count, len(skills)):
+        return None
+    if len(valid) == len(skills) == count:
+        return data
+    return {**data, "skills": valid, "skill_count": len(valid)}
+
+
+def _decode_catalog(body: bytes) -> object:
+    # Cache keys only: descriptions and identifiers are mostly unique. The standard
+    # decoder also accepts legacy BOM-prefixed files and escaped lone surrogates.
+    if jiter is not None:
+        with suppress(ValueError):
+            return jiter.from_json(body, cache_mode="keys")
+    return json.loads(body)
+
+
+def _read_disk_copy(path: Path, *, allow_stale: bool) -> _DiskCopy | None:
+    try:
+        mtime = path.stat().st_mtime
+        validator = None
+        if time.time() - mtime > HERMES_INDEX_TTL:
+            validator = _read_validator(path)
+            # Before taking the lock, avoid decoding tens of MB just to discard a stale hit.
+            if not allow_stale and (not validator or time.time() - validator.at > HERMES_INDEX_TTL):
+                return None
+        body = path.read_bytes()
+        data = _as_catalog(_decode_catalog(body))
+    except (OSError, ValueError):
+        return None
+    if data is None:
+        return None
+    # An independent writer can replace either file. Confirm only the exact bytes parsed.
+    if validator and hashlib.sha256(body).hexdigest() != validator.sha256:
+        validator = None
+    return _DiskCopy(path, data, validator.at if validator else mtime, validator)
+
+
+def _remove_legacy_catalog(root: Path, profile: Path, shared: Path) -> None:
+    legacy = profile / _INDEX_PATH
+    try:
+        if not legacy.is_file() or legacy.samefile(shared):
+            return
+        # A linked profile, skills tree or cache may belong to a different installation.
+        expected = root.resolve(strict=True) / "profiles" / profile.name / _INDEX_PATH
+        if legacy.resolve(strict=True) == expected:
+            legacy.unlink()
+    except (OSError, RuntimeError) as exc:
+        logger.debug("Could not retire legacy Skills Hub catalog %s: %s", legacy, exc)
+
+
+def _prune_legacy_catalogs(shared: Path, *, refreshed: bool) -> None:
+    """On a hit check only the caller. Sweep all live profiles after a shared refresh."""
+    home = get_hermes_home()
+    root = profile_layout_root(home)
+    if home != root:
+        _remove_legacy_catalog(root, home, shared)
+    if not refreshed:
+        return
+    try:
+        for profile in (root / "profiles").iterdir():
+            if profile == home or profile.name == "default" or not PROFILE_ID_RE.fullmatch(profile.name):
+                continue
+            if named_profile_is_live(profile):
+                _remove_legacy_catalog(root, profile, shared)
+    except FileNotFoundError:
+        return  # A single-profile installation may have no profiles directory.
+    except OSError as exc:
+        logger.debug("Could not enumerate profiles for Skills Hub cache cleanup: %s", exc)
+
+
+def _cached_catalog(paths: tuple[Path, ...], *, allow_stale: bool = False) -> _DiskCopy | None:
+    """Prefer fresh shared data, then fresh local, then the most recently confirmed usable copy."""
+    newest = None
+    for path in paths:
+        copy = _read_disk_copy(path, allow_stale=allow_stale)
+        if copy is None:
+            continue
+        if copy.fresh:
+            if len(paths) > 1 and path == paths[0]:
+                _prune_legacy_catalogs(path, refreshed=False)
+            return copy
+        if allow_stale and (newest is None or copy.confirmed_at > newest.confirmed_at):
+            newest = copy
+    return newest
+
+
+def _lock_catalog(stack: ExitStack, paths: tuple[Path, ...], timeout: float) -> None:
+    for path in paths:
+        try:
+            stack.enter_context(_hub_file_lock(path, _INDEX_LOCK_HOLDER, timeout))
+            return
+        except TimeoutError:
+            raise  # The shared writer owns the refresh, even if we could lock locally.
+        except OSError as exc:
+            logger.debug("Could not lock Skills Hub catalog %s: %s", path, exc)
+
+
+def _write_catalog_cache(paths: tuple[Path, ...], data: bytes) -> Optional[Path]:
+    """Try the profile's own cache if its installation is mounted read-only."""
+    for path in paths:
+        try:
+            atomic_write_bytes(path, data)
+            return path
+        except OSError as exc:
+            logger.debug("Could not write Skills Hub cache %s: %s", path, exc)
+    return None
+
+
+def _refresh_catalog(paths: tuple[Path, ...]) -> Optional[dict]:
+    # A previous writer may have finished (successfully or otherwise) while we waited.
+    cached = _cached_catalog(paths, allow_stale=True)
+    if cached and cached.fresh:
+        return cached.body
+    failures = tuple(path.with_suffix(".failed") for path in paths)
+    if any(_read_json_if_fresh(path, _INDEX_RETRY_SECONDS) is True for path in failures):
+        return cached.body if cached else None
+    validator = cached.validator if cached else None
+    outcome = _fetch_hermes_index(validator)
+    if isinstance(outcome, _Unchanged) and validator and cached:
+        confirmed = _write_confirmed(cached.path, validator.url, validator.etag, validator.sha256)
+        if cached.path == paths[0]:
+            if confirmed:
+                _prune_legacy_catalogs(cached.path, refreshed=True)
+            elif len(paths) > 1:
+                # The shared volume may be read-only. Keep the next lookup off the network.
+                _store_catalog(paths[1:], _Changed(cached.body, validator.etag, validator.url))
+        return cached.body
+    if not isinstance(outcome, _Changed):
+        # A single lookup exhausting its budget is not a shared network failure.
+        skills_hub_http.lookup_timeout()
+        # Keep the catalog's mtime intact: an offline result must not restart its six-hour TTL.
+        _write_catalog_cache(failures, b"true")
+        return cached.body if cached else None
+    if _store_catalog(paths, outcome) == paths[0]:
+        _prune_legacy_catalogs(paths[0], refreshed=True)
     return outcome.body
 
 
-def _fetch_hermes_index(url: str, etag: str = "") -> _Changed | _Unchanged | None:
-    """The index at ``url`` (conditional on ``etag`` when one is given), or None on any failure.
+def _store_catalog(paths: tuple[Path, ...], outcome: _Changed) -> Path | None:
+    # Hash the same bytes we publish, even when a confirmed fallback is re-encoded locally.
+    body = json.dumps(outcome.body, separators=(",", ":")).encode()
+    written = _write_catalog_cache(paths, body)
+    if written is not None:
+        _write_confirmed(written, outcome.url, outcome.etag, hashlib.sha256(body).hexdigest())
+    return written
+
+
+def _load_hermes_index() -> Optional[dict]:
+    """Reuse one public catalog per root, including across CLI and desktop processes."""
+    shared = _hermes_index_cache_file()
+    local = _index_cache_dir() / _INDEX_PATH.name
+    paths = (shared,) if local == shared else (shared, local)
+    cached = _cached_catalog(paths)
+    if cached is not None:
+        return cached.body
+    with ExitStack() as stack:
+        # Give a normal refresh time to finish before serving stale data. Only
+        # callers without a usable copy spend the rest of the cold-start budget.
+        started = time.monotonic()
+        for budget in (_INDEX_HTTP_TIMEOUT, skills_hub_http.HUB_LOOKUP_TIMEOUT):
+            remaining = skills_hub_http.lookup_timeout(started + budget - time.monotonic())
+            try:
+                _lock_catalog(stack, paths, remaining)
+            except TimeoutError:
+                cached = _cached_catalog(paths, allow_stale=True)
+                if cached is not None:
+                    return cached.body
+            else:
+                return _refresh_catalog(paths)
+        return None
+
+
+def _fetch_hermes_index_url(url: str, *, budget: float, etag: str = "") -> _Changed | _Unchanged | None:
+    """Fetch the centralized skills index from one ``url`` (conditional on ``etag``), or None on failure.
 
     Brotli is deliberately NOT negotiated: the index is tens of MB and httpx's
     streaming Brotli decoder (brotlicffi, pinned for Discord attachments) raises
@@ -145,8 +342,7 @@ def _fetch_hermes_index(url: str, etag: str = "") -> _Changed | _Unchanged | Non
     Skills Hub. gzip/deflate first; the identity retry covers proxies that
     ignore the header and return Brotli anyway.
     """
-    # Split the old 15s fetch allowance so stale search still fits in the 30s fan-out.
-    deadline = time.monotonic() + 15.0 / len(HERMES_INDEX_URLS)
+    deadline = time.monotonic() + budget
     # A weak ETag (W/"...", which CDN77 sends with gzip) goes back byte for byte.
     conditional = {"If-None-Match": etag} if etag else {}
     for accept_encoding in ("gzip, deflate", "identity"):
@@ -155,14 +351,16 @@ def _fetch_hermes_index(url: str, etag: str = "") -> _Changed | _Unchanged | Non
             return None
         try:
             resp = skills_hub_http._skills_hub_http_get(
-                url, timeout=remaining, headers={**conditional, "Accept-Encoding": accept_encoding})
+                url, timeout=remaining,
+                headers={**conditional, "Accept-Encoding": accept_encoding},
+            )
             if resp.status_code == 304 and etag:
                 return _Unchanged()
             if resp.status_code != 200:
                 logger.debug("Hermes index fetch from %s returned %d", url, resp.status_code)
                 return None
-            data = resp.json()
-            if not (isinstance(data, dict) and isinstance(data.get("skills"), list)):
+            data = _as_catalog(resp.json())
+            if data is None:
                 return None
             new_etag = resp.headers.get("ETag")
             return _Changed(data, new_etag if isinstance(new_etag, str) else "", url)
@@ -171,6 +369,17 @@ def _fetch_hermes_index(url: str, etag: str = "") -> _Changed | _Unchanged | Non
         except (httpx.HTTPError, ValueError) as e:  # ValueError: bad JSON or bad UTF-8
             logger.debug("Hermes index fetch from %s failed: %s", url, e)
             return None
+    return None
+
+
+def _fetch_hermes_index(validator: _Validator | None) -> _Changed | _Unchanged | None:
+    """Each host receives only the ETag it issued for this copy."""
+    per_url_budget = _INDEX_HTTP_TIMEOUT / len(HERMES_INDEX_URLS)
+    for url in HERMES_INDEX_URLS:
+        etag = validator.etag if validator and validator.url == url else ""
+        outcome = _fetch_hermes_index_url(url, budget=per_url_budget, etag=etag)
+        if outcome is not None:
+            return outcome
     return None
 
 
@@ -302,9 +511,40 @@ def lookup_sources(sources: list[SkillSource], identifier: str) -> list[SkillSou
     return [src for src in sources if src.source_id() == named and not unsearched_registry(src.source_id())]
 
 
+def _probe_adapter(fn, identifier: str):
+    """An adapter can fail independently, but deadline expiry stops the whole lookup."""
+    skills_hub_http.lookup_timeout()
+    try:
+        result = fn(identifier)
+    except (DeadlineExpired, SkillRevoked):
+        raise
+    except Exception:
+        logger.debug("Skills Hub adapter probe failed", exc_info=True)
+        result = None
+    skills_hub_http.lookup_timeout()
+    return result
+
+
+def probe_sources(identifier: str, sources: list[SkillSource]):
+    """(meta, bundle, source) from ONE adapter — mixing skills.sh metadata with a ClawHub zip of
+    a same-named skill once showed the wrong SKILL.md. Falls back to the first meta-only hit.
+    """
+    first_meta = None
+    first_meta_source = None
+    for src in sources:
+        meta = _probe_adapter(src.inspect, identifier)
+        bundle = _probe_adapter(src.fetch, identifier)
+        if bundle:
+            if meta is None:
+                meta = _probe_adapter(src.inspect, identifier)
+            return meta, bundle, src
+        if first_meta is None and meta:
+            first_meta, first_meta_source = meta, src
+    return first_meta, None, first_meta_source
+
+
 def create_source_router(auth: Optional[GitHubAuth] = None) -> list[SkillSource]:
     """All configured source adapters, in priority order."""
-    from tools.skills_hub import TapsManager
     if auth is None:
         auth = GitHubAuth()
     return [
@@ -322,123 +562,106 @@ def create_source_router(auth: Optional[GitHubAuth] = None) -> list[SkillSource]
 
 def _search_one_source(
     src: SkillSource, query: str, limit: int, provider_filter: str = "",
-) -> tuple[str, list[SkillMeta]]:
-    """Search a single source.  Runs in a thread for parallelism."""
+) -> Optional[list[SkillMeta]]:
+    """None means the index is unavailable, distinct from a successful search with no hits."""
     try:
+        # This property can wait for a lock or download the entire catalog. It
+        # must run in the same deadline-bound worker as the search itself.
+        if src.source_id() == "hermes-index" and not getattr(src, "is_available", False):
+            return None
         # These sources mix providers in one catalog. Narrow before their top-N
         # cut so another provider cannot crowd every requested match out.
         if provider_filter and isinstance(src, (HermesIndexSource, GitHubSource)):
-            return src.source_id(), src.search(query, limit=limit, provider_filter=provider_filter)
-        return src.source_id(), src.search(query, limit=limit)
+            results = src.search(query, limit=limit, provider_filter=provider_filter)
+        else:
+            results = src.search(query, limit=limit)
+        if provider_filter:
+            results = _filter_results_by_provider(results, provider_filter)
+        # Cached indexes may predate registry removal.
+        return [r for r in results if not unsearched_registry(r.source or "")]
     except Exception as e:
         logger.debug("Search failed for %s: %s", src.source_id(), e)
-        return src.source_id(), []
+        return []
 
 
-def _select_active_sources(sources: list[SkillSource], source_filter: str) -> list[SkillSource]:
-    """Sources to query for ``source_filter``.
+_SourceBatch = list[tuple[int, SkillSource]]
 
-    A provider filter (nvidia/openai/...) is not a source id — the data lives
-    in the index/github source under ``extra.provider`` — so it selects like
-    "all". Mixed-provider sources narrow before their top-N cut; the walker
-    cuts every source's results. "official" is always queried alongside an
-    explicit source filter. ``sources`` holds no unsearched registry; asking
-    for one selects nothing (callers show ``unsearched_source_notice``).
-    """
+
+def _select_active_sources(
+    sources: list[SkillSource], source_filter: str,
+) -> tuple[_SourceBatch, _SourceBatch]:
+    """Split immediately searchable sources from registries covered by the index, without I/O."""
     if unsearched_registry(source_filter):
-        return []
-    effective = "all" if _provider_filter_of(source_filter) else source_filter
-    index_available = effective == "all" and any(
-        src.source_id() == "hermes-index" and getattr(src, "is_available", False) for src in sources
-    )
-    active: list[SkillSource] = []
-    for src in sources:
-        sid = src.source_id()
-        if effective != "all" and sid != effective and sid != "official":
-            continue
-        if index_available and sid in API_SOURCE_IDS:
-            continue
-        active.append(src)
-    return active
-
-
-def _index_miss_fallback_sources(
-    sources: list[SkillSource], active: list[SkillSource], query: str, source_counts: dict[str, int],
-    provider_filter: str = "",
-) -> list[SkillSource]:
-    """Registries to consult after the index stood in for them and found nothing.
-
-    Empty for a browse (no query), when the index was not consulted (no skip
-    happened), when it returned matches, or when it did not answer at all
-    (timed out: no budget is left and the registries would only be blamed as
-    late without being asked). Also empty under a provider filter
-    (``--source nvidia``): the fallback registries carry no ``extra.provider``,
-    so their results would all be cut and the calls would only burn budget.
-    """
-    if not query.strip() or provider_filter or not any(src.source_id() == "hermes-index" for src in active):
-        return []
-    if source_counts.get("hermes-index") != 0:
-        return []
-    return [src for src in sources if src.source_id() in _INDEX_MISS_FALLBACK_IDS and src not in active]
+        return [], []
+    ordered = list(enumerate(sources))
+    if source_filter != "all" and not _provider_filter_of(source_filter):
+        return [(i, src) for i, src in ordered if src.source_id() in (source_filter, "official")], []
+    if not any(src.source_id() == "hermes-index" for src in sources):
+        return ordered, []
+    active = [(i, src) for i, src in ordered if src.source_id() not in API_SOURCE_IDS]
+    deferred = [(i, src) for i, src in ordered if src.source_id() in API_SOURCE_IDS]
+    return active, deferred
 
 
 def _fan_out(
-    active: list[SkillSource], query: str, per_source_limits: dict[str, int], provider_filter: str,
-    deadline: float, on_source_done: Optional[Any], all_results: list[SkillMeta],
-    source_counts: dict[str, int], timed_out_ids: list[str],
-) -> None:
-    """Query ``active`` in parallel until ``deadline`` (monotonic), merging into the accumulators."""
-    from concurrent.futures import as_completed
-    from agent.daemon_pool import DaemonThreadPoolExecutor
+    active: _SourceBatch, deferred: _SourceBatch, query: str,
+    per_source_limits: dict[str, int], provider_filter: str, deadline: float,
+    on_source_done: Optional[Any], all_results: list[SkillMeta], source_counts: dict[str, int],
+    timed_out_ids: list[str],
+) -> _SourceBatch:
+    """Collect results until the deadline and return registries eligible for an index-miss retry."""
+    if not active or time.monotonic() >= deadline:
+        timed_out_ids.extend(src.source_id() for _, src in active)
+        return []
+    # A context manager would join slow workers at shutdown and defeat the deadline.
+    pool = DaemonThreadPoolExecutor(max_workers=min(len(active) + len(deferred), 8))
+    pending = {}
+    # A deferred registry retains its configured priority on an unavailable index.
+    # Progress still follows completion order.
+    batches: dict[int, list[SkillMeta]] = {}
 
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        timed_out_ids.extend(src.source_id() for src in active)
-        return
-    # Not a ``with`` block: its shutdown(wait=True) would block on a slow source
-    # for minutes and defeat ``overall_timeout``. Daemon workers so an
-    # abandoned source cannot block interpreter exit either.
-    pool = DaemonThreadPoolExecutor(max_workers=min(len(active), 8))
-    futures = {
-        pool.submit(
-            _search_one_source, src, query, per_source_limits.get(src.source_id(), 50), provider_filter,
-        ): src.source_id()
-        for src in active
-    }
-    # Merged in source order, not completion order: the dedupe keeps the first copy of an
-    # identifier on a trust tie, which must not depend on which source answered first.
-    finished: dict[Any, list[SkillMeta]] = {}
+    def submit(batch: _SourceBatch) -> None:
+        for position, src in batch:
+            sid = src.source_id()
+            limit = per_source_limits.get(sid, 50)
+            future = pool.submit(_search_one_source, src, query, limit, provider_filter)
+            pending[future] = (sid, position)
+
     try:
-        for fut in as_completed(futures, timeout=remaining):
-            try:
-                sid, results = fut.result(timeout=0)
-                if provider_filter:
-                    # One owner for the merged provider cut: sources that cannot
-                    # filter per-tap (official, url, ...) are narrowed here, so
-                    # every caller (CLI, TUI gateway, dashboard) sees one rule.
-                    results = _filter_results_by_provider(results, provider_filter)
-                # Cached indexes can predate registry removal: never surface those rows.
-                results = [r for r in results if not unsearched_registry(r.source or "")]
+        submit(active)
+        while pending:
+            done, _ = wait(pending, timeout=deadline - time.monotonic(), return_when=FIRST_COMPLETED)
+            if not done:
+                late = [sid for sid, _ in pending.values()]
+                timed_out_ids.extend(late)
+                logger.debug("Skills browse timed out waiting for: %s", ", ".join(late))
+                break
+            for future in done:
+                sid, position = pending.pop(future)
+                results = future.result()
+                if results is None:
+                    # Offline or invalid index: start the full registry search
+                    # now, even if an independent source is still running.
+                    if sid == "hermes-index" and time.monotonic() < deadline:
+                        submit(deferred)
+                        deferred = []
+                    results = []
                 source_counts[sid] = len(results)
-                finished[fut] = results
+                batches[position] = results
                 if on_source_done:
-                    on_source_done(sid, len(results))
-            except Exception:
-                pass
-    except TimeoutError:
-        late = [futures[f] for f in futures if not f.done()]
-        timed_out_ids.extend(late)
-        if late:
-            logger.debug("Skills browse timed out waiting for: %s", ", ".join(late))
+                    with suppress(Exception):
+                        on_source_done(sid, len(results))
     finally:
-        for fut in futures:
-            all_results.extend(finished.get(fut, ()))
         pool.shutdown(wait=False, cancel_futures=True)
+    for position in sorted(batches):
+        all_results.extend(batches[position])
+    return deferred
 
 
 def parallel_search_sources(
     sources: list[SkillSource], query: str = "", per_source_limits: Optional[dict[str, int]] = None,
-    source_filter: str = "all", overall_timeout: float = 30, on_source_done: Optional[Any] = None,
+    source_filter: str = "all", overall_timeout: float = skills_hub_http.HUB_LOOKUP_TIMEOUT,
+    on_source_done: Optional[Any] = None,
 ) -> tuple[list[SkillMeta], dict[str, int], list[str]]:
     """Search all sources in parallel with an overall timeout.
 
@@ -454,31 +677,31 @@ def parallel_search_sources(
     every caller (CLI, TUI gateway, dashboard) still finds skills the index
     has not picked up yet.
     """
+    deadline = time.monotonic() + skills_hub_http.lookup_timeout(overall_timeout)
     per_source_limits = per_source_limits or {}
     sources = searched_sources(sources)  # once, for both passes
-    active = _select_active_sources(sources, source_filter)
+    active, deferred = _select_active_sources(sources, source_filter)
     provider_filter = _provider_filter_of(source_filter)
     all_results: list[SkillMeta] = []
     source_counts: dict[str, int] = {}
     timed_out_ids: list[str] = []
-    if not active:
-        return all_results, source_counts, timed_out_ids
-
-    deadline = time.monotonic() + overall_timeout
-    _fan_out(active, query, per_source_limits, provider_filter, deadline, on_source_done,
-             all_results, source_counts, timed_out_ids)
-    fallback = _index_miss_fallback_sources(sources, active, query, source_counts, provider_filter)
-    if fallback:
+    skipped = _fan_out(active, deferred, query, per_source_limits, provider_filter, deadline,
+                       on_source_done, all_results, source_counts, timed_out_ids)
+    # Only a completed, unfiltered miss warrants another pass. A timed-out
+    # index has no count, and these registries carry no provider metadata.
+    if (skipped and query.strip() and not provider_filter
+            and source_counts.get("hermes-index") == 0 and time.monotonic() < deadline):
+        fallback = [(i, src) for i, src in skipped if src.source_id() in _INDEX_MISS_FALLBACK_IDS]
         fallback_deadline = min(deadline, time.monotonic() + _INDEX_MISS_FALLBACK_BUDGET)
-        _fan_out(fallback, query, per_source_limits, provider_filter, fallback_deadline, on_source_done,
-                 all_results, source_counts, timed_out_ids)
+        _fan_out(fallback, [], query, per_source_limits, provider_filter, fallback_deadline,
+                 on_source_done, all_results, source_counts, timed_out_ids)
     return all_results, source_counts, timed_out_ids
 
 
 def unified_search(query: str, sources: list[SkillSource],
                    source_filter: str = "all", limit: int = 10) -> list[SkillMeta]:
     """Search all sources (in parallel) and merge results."""
-    all_results, _, _ = parallel_search_sources(sources, query=query, source_filter=source_filter, overall_timeout=30)
+    all_results, _, _ = parallel_search_sources(sources, query=query, source_filter=source_filter)
     deduped = _dedupe_by_trust(all_results)
     # Stable-sort by trust before truncating so the limit cut never drops a
     # builtin/official entry because a high-volume community source finished

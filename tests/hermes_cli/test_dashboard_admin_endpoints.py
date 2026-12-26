@@ -735,6 +735,24 @@ class TestSkillsHubPreviewEndpoint:
         r = self.client.get("/api/skills/hub/preview?identifier=nope/x")
         assert r.status_code == 404
 
+    @pytest.mark.parametrize("endpoint", ["preview", "scan"])
+    def test_hub_lookup_timeout_returns_gateway_timeout(self, monkeypatch, endpoint, fake_clock):
+        from tools import skills_hub_http
+
+        fake_clock.install(skills_hub_http)
+
+        class SlowSource:
+            def source_id(self):
+                return "github"
+
+            def inspect(self, identifier):
+                fake_clock.advance(31)
+
+        monkeypatch.setattr("tools.skills_hub_search.create_source_router", lambda: [SlowSource()])
+        response = self.client.get(f"/api/skills/hub/{endpoint}?identifier=example/id")
+        assert response.status_code == 504
+        assert "timed out" in response.json()["detail"]
+
 
 class TestSkillsHubScanEndpoint:
     @pytest.fixture(autouse=True)

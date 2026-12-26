@@ -16,6 +16,7 @@ from rich.markup import render
 from rich.panel import Panel
 from rich.table import Table
 
+from agent.deadline import DeadlineExpired, run_bounded_sync
 # tools.skills_hub / tools.skills_guard are imported inside functions (cycles + startup cost).
 from hermes_constants import display_hermes_home
 
@@ -77,18 +78,6 @@ def _table(*columns, **table_kw) -> Table:
         header, kw = col if isinstance(col, tuple) else (col, {"style": "dim"})
         table.add_column(header, **kw)
     return table
-
-
-def _try(fn, *args):
-    """`fn(*args)`, or None when it raises (adapter probes are best-effort). A revoked skill is an
-    answer, not a failed probe."""
-    from tools.skill_revocation import SkillRevoked
-    try:
-        return fn(*args)
-    except SkillRevoked:
-        raise
-    except Exception:
-        return None
 
 
 def _sources(identifier: str = ""):
@@ -259,9 +248,11 @@ def _resolve_short_name(name: str, sources, console: Console, attempt: Optional[
     record) gets ``failure_class`` ``ambiguous`` / ``not_found`` when it returns ""."""
     attempt = attempt if attempt is not None else {}
     from tools.skills_hub_search import short_name_refusal, unsearched_short_name_refusal, unified_search
+    from tools import skills_hub_http
     c = console or _console
     c.print(f"[dim]Resolving '{name}'...[/]")
     results = unified_search(name, sources, source_filter="all", limit=20)
+    skills_hub_http.lookup_timeout()
     exact = _exact_name_hits(results, name)
 
     if len(exact) == 1:
@@ -302,21 +293,21 @@ def _resolve_short_name(name: str, sources, console: Console, attempt: Optional[
 
 
 def _resolve_source_meta_and_bundle(identifier: str, sources):
-    """(meta, bundle, source) from ONE adapter — mixing skills.sh metadata with a ClawHub zip of
-    a same-named skill once showed the wrong SKILL.md. Falls back to the first meta-only hit.
-    """
-    first_meta = None
-    first_meta_source = None
-    for src in sources:
-        meta = _try(src.inspect, identifier)
-        bundle = _try(src.fetch, identifier)
-        if bundle:
-            if meta is None:
-                meta = _try(src.inspect, identifier)
-            return meta, bundle, src
-        if first_meta is None and meta:
-            first_meta, first_meta_source = meta, src
-    return first_meta, None, first_meta_source
+    """Bound the read-only work. A late result must never reach quarantine or installation."""
+    # health: allow PLC0415 -- local skills listing must not load the HTTP stack
+    from tools import skills_hub_http, skills_hub_search
+
+    def fetch():
+        # The worker owns its client so expiry cannot close an in-flight request.
+        with skills_hub_http.skills_hub_http_session():
+            return skills_hub_search.probe_sources(identifier, sources)
+
+    with skills_hub_http.hub_lookup_budget():
+        remaining = skills_hub_http.lookup_timeout()
+        result = run_bounded_sync(fetch, remaining, label="Skills Hub lookup")
+        if result.timed_out:
+            raise DeadlineExpired(result.label, skills_hub_http.HUB_LOOKUP_TIMEOUT)
+        return result.value
 
 
 def _full_identifier(identifier: str, sources, c, attempt: Optional[dict] = None,
@@ -329,20 +320,39 @@ def _full_identifier(identifier: str, sources, c, attempt: Optional[dict] = None
     return _resolve_short_name(identifier, sources, c, attempt)
 
 
-def _resolve_identifier(identifier: str, sources, c) -> tuple:
+def _resolve_identifier(identifier: str, sources, c, attempt: Optional[dict] = None,
+                        source_id: Optional[str] = None) -> tuple:
     """Short-name resolution + (meta, bundle, source). identifier == "" means unresolved."""
-    from tools.skill_revocation import refuse_resolved
-    from tools.skills_hub_http import skills_hub_http_session
+    from tools.skill_revocation import refuse_install, refuse_resolved
+    from tools.skills_hub_http import hub_lookup_budget
     from tools.skills_hub_search import lookup_sources
-    sources = lookup_sources(sources, identifier)
-    with skills_hub_http_session():
-        identifier = _full_identifier(identifier, sources, c)
-        if not identifier:
-            return "", None, None, None
-        refuse_resolved(identifier)  # before anything is asked of a listed repository
-        meta, bundle, source = _resolve_source_meta_and_bundle(identifier, sources)
-        refuse_resolved(identifier, meta, bundle)
-        return identifier, meta, bundle, source
+    if attempt is None:
+        sources = lookup_sources(sources, identifier)
+    try:
+        with hub_lookup_budget():
+            identifier = _full_identifier(identifier, sources, c, attempt, pinned=bool(source_id))
+            if not identifier:
+                # A registry refusing a name search is distinct from an unknown skill.
+                if attempt is not None:
+                    if _hub_rate_limited(sources):
+                        attempt["failure_class"] = "rate_limited"
+                    elif _hub_rejected_credentials(sources):
+                        attempt["failure_class"] = "auth_rejected"
+                return "", None, None, None
+            if attempt is not None:
+                refuse_install(identifier, source_id or "")
+                c.print(f"\n[bold]Fetching:[/] {_display_value(identifier)}", emoji=False)
+            else:
+                refuse_resolved(identifier)
+            meta, bundle, source = _resolve_source_meta_and_bundle(identifier, sources)
+            if attempt is None:
+                refuse_resolved(identifier, meta, bundle)
+            return identifier, meta, bundle, source
+    except DeadlineExpired as exc:
+        _print_error(c, f"Skills Hub lookup timed out after {exc.timeout_s:g} seconds. Please retry.")
+        if attempt is not None:
+            attempt["failure_class"] = "network"
+        return "", None, None, None
 
 
 def _is_valid_installed_skill_name(name: str) -> bool:
@@ -1039,7 +1049,6 @@ def _install_skill(identifier: str, category: str, force: bool, c: Console, skip
     from tools.skill_revocation import refuse_install
     from tools.skills_hub_install import bundle_content_hash
     from tools.skills_hub import ensure_hub_dirs
-    from tools.skills_hub_http import skills_hub_http_session
     from tools.skills_hub_install import discard_quarantine, install_from_quarantine, quarantine_bundle
     from tools.skills_hub_search import registry_from_identifier
     from tools.skills_guard import should_allow_install
@@ -1054,20 +1063,9 @@ def _install_skill(identifier: str, category: str, force: bool, c: Console, skip
     if sources is None:
         attempt["failure_class"] = "not_found"
         return None, "failed", False
-    # One pooled guarded client for the whole resolve + fetch fan-out (tree, SKILL.md, N support files).
-    with skills_hub_http_session():
-        identifier = _full_identifier(identifier, sources, c, attempt, pinned=bool(source_id))
-        if not identifier:
-            # Search fans out to every adapter and swallows their errors: a name that resolved to
-            # nothing while GitHub was refusing us is the refusal, not a missing skill.
-            if _hub_rate_limited(sources):
-                attempt["failure_class"] = "rate_limited"
-            elif _hub_rejected_credentials(sources):
-                attempt["failure_class"] = "auth_rejected"
-            return None, "failed", False
-        refuse_install(identifier, source_id or "")  # before any download
-        c.print(f"\n[bold]Fetching:[/] {_display_value(identifier)}", emoji=False)
-        meta, bundle, _matched_source = _resolve_source_meta_and_bundle(identifier, sources)
+    identifier, meta, bundle, _matched_source = _resolve_identifier(identifier, sources, c, attempt, source_id)
+    if not identifier:
+        return None, "failed", False
     if _matched_source is not None:
         attempt["registry"] = _matched_source.source_id() or "other"
     elif attempt.get("registry") == "unresolved":
