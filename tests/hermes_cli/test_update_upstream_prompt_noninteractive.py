@@ -107,9 +107,7 @@ class TestUpstreamPromptNonInteractive:
 
     def test_interactive_accept_adds_upstream(self, fork_without_upstream):
         fork_without_upstream.stdin_input.return_value = "y"
-        with patch.object(
-            update_cmd, "_count_commits_between", return_value=-1
-        ), patch.object(update_cmd.subprocess, "run"):
+        with patch.object(update_cmd.subprocess, "run"):
             p_in, p_out = _tty(True, True)
             with p_in, p_out:
                 update_cmd._sync_with_upstream_if_needed(

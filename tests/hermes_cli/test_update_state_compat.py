@@ -1918,7 +1918,7 @@ def test_fork_upstream_sync_blocks_incompatible_commit_and_propagates_stop_class
         update_cmd._pull_updates(
             ["git"], "main", None, prompt_for_restore=False, gw_input_fn=None,
             discard_local_changes=False, keep_stash=False, target_ref="origin/main",
-            sync_upstream=True, assume_yes=True,
+            upstream_check=update_cmd._UpstreamCheck(checked=True, target=bad_upstream),
         )
     assert late_exit.value.code == 1
     assert len(rolled) == 1
