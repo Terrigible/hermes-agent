@@ -49,7 +49,7 @@ from terminal_backends.local_pythonpath import (
     _build_hermes_repo_root_aliases, _strip_hermes_owned_pythonpath_and_runtime_markers)
 from terminal_backends.environment_session_env import (
     _secret_fd_token, _secret_gen_token, _secret_restore_token, _secret_src_token)
-from terminal_backends.local_secret_handoff import SecretHandoff, profile_secret_names
+from terminal_backends.local_secret_handoff import SecretHandoff, join_secret_reader, profile_secret_names
 from hermes_cli._startup_fast import project_root_str
 from hermes_cli.profile_env import is_global_env, is_process_home, load_env_file
 
@@ -1667,27 +1667,27 @@ class LocalEnvironment(HostEnvShell):
         session_id = getattr(self, "_session_id", "")
         token = _secret_fd_token(session_id)
         secret_fd, source_fd, restore_fd, secret_reader = -1, -1, -1, None
-        if handoff is not None and token in cmd_string:
-            # This session's secret exports ride the command's own env, never the snapshot file;
-            # the dump writes the new set to the pipe (``local_secret_handoff``, #62336). Names the
-            # wrapper save/restores (declared key holders, profile passthrough) take the run env's
-            # value, exactly as when the snapshot carried them, so a scrubbed key stays scrubbed.
-            if not login:
-                source_fd, restore_fd = handoff.open_source(
-                    self._shell_state_paths(), skip=self._snapshot_excluded_passthrough_names())
-                cmd_string = (cmd_string.replace(_secret_src_token(session_id), str(source_fd))
-                              .replace(_secret_restore_token(session_id), str(restore_fd)))
-            generation = handoff.new_generation()
-            secret_fd, secret_reader = handoff.start_reader(self._snapshot_write_path(login), generation)
-            cmd_string = cmd_string.replace(token, str(secret_fd)).replace(_secret_gen_token(session_id), generation)
-        # Login invocations (init_session's env snapshot) source the user's rc /
-        # custom init files so nvm/asdf/pyenv land on PATH in the snapshot; then the
-        # spawn env's dirs a resetting profile dropped are re-appended (#56634).
-        if login:
-            cmd_string = _append_dropped_path_entries(cmd_string, run_env.get("PATH", ""))
-            cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
         command_file = None
         try:
+            if handoff is not None and token in cmd_string:
+                # This session's secret exports ride the command's own env, never the snapshot file;
+                # the dump writes the new set to the pipe (``local_secret_handoff``, #62336). Names the
+                # wrapper save/restores (declared key holders, profile passthrough) take the run env's
+                # value, exactly as when the snapshot carried them, so a scrubbed key stays scrubbed.
+                if not login:
+                    source_fd, restore_fd = handoff.open_source(
+                        self._shell_state_paths(), skip=self._snapshot_excluded_passthrough_names())
+                    cmd_string = (cmd_string.replace(_secret_src_token(session_id), str(source_fd))
+                                  .replace(_secret_restore_token(session_id), str(restore_fd)))
+                generation = handoff.new_generation()
+                secret_fd, secret_reader = handoff.start_reader(self._snapshot_write_path(login), generation)
+                cmd_string = cmd_string.replace(token, str(secret_fd)).replace(_secret_gen_token(session_id), generation)
+            # Login invocations (init_session's env snapshot) source the user's rc /
+            # custom init files so nvm/asdf/pyenv land on PATH in the snapshot; then the
+            # spawn env's dirs a resetting profile dropped are re-appended (#56634).
+            if login:
+                cmd_string = _append_dropped_path_entries(cmd_string, run_env.get("PATH", ""))
+                cmd_string = _prepend_shell_init(cmd_string, _resolve_shell_init_files())
             # Git Bash can silently truncate -c at 8,186 Unicode code points.
             # Leave some headroom and count the complete script, including login init.
             if _IS_WINDOWS and len(cmd_string) > 8_000:
@@ -1753,9 +1753,10 @@ class LocalEnvironment(HostEnvShell):
             if command_file is not None and proc.poll() is not None:
                 with contextlib.suppress(OSError):
                     os.unlink(command_file)
-            if (reader := getattr(proc, "_hermes_secret_reader", None)) is not None:
-                reader.join(timeout=2)
             if (owned_pgid := getattr(proc, "_hermes_owned_pgid", None)) is not None:
+                # Only the owner waits for exports. A yielded shell may still be
+                # minutes away from its dump, so the registry joins it on exit.
+                join_secret_reader(proc)
                 proc._hermes_owned_pgid = None
                 release_process_groups([owned_pgid])
 

@@ -20,6 +20,7 @@ from pathlib import Path
 
 _IS_WINDOWS = platform.system() == "Windows"
 from terminal_backends.hosted_scope import hosted_scope, producer_fields
+from terminal_backends.local_secret_handoff import join_secret_reader
 from terminal_backends.local import _append_dropped_path_entries, _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env, _terminal_env, routed_terminal_base
 from hermes_cli._subprocess_compat import agent_job_prefix, windows_hide_flags
 from dataclasses import dataclass, field
@@ -1006,6 +1007,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                 logger.warning("%s wait failed; leaving process tracked: %s", label, e)
                 return
             logger.warning("%s wait failed; recording known exit status: %s", label, e)
+        join_secret_reader(session.process)
         self._finish_exited(session, exit_code())
 
 
@@ -1432,11 +1434,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         readable bytes non-blocking and flip ``exited``. No-op for env/PTY, exited and
         detached sessions.
 
-        The reader thread (`_reader_loop`) sets `session.exited = True` only in its `finally` block, which
-        runs when `stdout.read()` returns EOF. If the direct `Popen` child has exited but a descendant
-        process (e.g. a daemon spawned by `hermes update` restarting the gateway) is still holding the
-        stdout pipe open, the reader blocks forever and poll() keeps returning "running" indefinitely (issue
-        #17327 — 74 polls over 7 minutes on Feishu).
+        An inherited pipe once kept a finished command "running" for 74 polls over 7 minutes (#17327).
         """
         if session is None or session.exited:
             return
@@ -1466,6 +1464,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             # snapshot (and wait() marks it consumed), so give the reader a moment to publish.
             if session._completion_event.wait(_READER_FINAL_DRAIN_WAIT_SECONDS):
                 return
+            join_secret_reader(proc)
             with session._lock:
                 session.mark_exited(rc)
             logger.info(
@@ -1491,11 +1490,10 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
                         fcntl.fcntl(fd, fcntl.F_SETFL, flags)
             except Exception as e:
                 logger.debug("Non-blocking drain failed for %s: %s", session.id, e)
-        with session._lock:
-            session.mark_exited(rc)
-        logger.info("Reconciled session %s: direct child exited with code %s but reader was still blocked "
-                    "(orphaned pipe). Flipped to exited.", session.id, rc)
-        self._move_to_finished(session)
+        # An orphaned stdout pipe can leave us publishing ahead of _finish_reader.
+        join_secret_reader(proc)
+        self._finish_exited(session, rc)
+        logger.info("Reconciled session %s: direct child exited with code %s (orphaned pipe).", session.id, rc)
 
     @staticmethod
     def _status_head(session: ProcessSession) -> dict:

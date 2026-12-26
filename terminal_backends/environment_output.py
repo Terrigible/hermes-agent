@@ -6,6 +6,7 @@ stdout drain thread used by ``BaseEnvironment._wait_for_process``.
 """
 
 import codecs
+import contextvars
 import os
 import re
 import secrets
@@ -22,6 +23,7 @@ from agent.terminal_env_provider import ProcessHandle
 from hermes_constants import get_hermes_home
 from terminal_backends.environment_session_env import _cwd_fallback_path
 from terminal_backends.fd_wait import open_fd_waiter
+from tools.context import InterruptibleEvent
 from tools.results import head_tail_split, truncation_notice
 from hermes_cli._subprocess_compat import windows_hide_flags
 from utils import unlink_files_older_than
@@ -517,7 +519,50 @@ class _ThreadedProcessHandle:
 
 
 # --- Stdout drain thread ---
-def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: threading.Event | None = None) -> None:
+class DrainStop(threading.Event):
+    """One yieldable reader. Allocate the wake pipe inside the reader so failed
+    or interrupted thread starts cannot strand it. Only that reader closes the read end.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.drained = InterruptibleEvent()
+        self._lock = threading.Lock()
+        self._writer = -1
+
+    def set(self) -> None:
+        with self._lock:
+            super().set()
+            self._wake()
+
+    def _wake(self) -> None:
+        if self._writer >= 0:
+            os.close(self._writer)
+            self._writer = -1
+
+    def arm(self, waiter) -> int:
+        with self._lock:
+            if self.is_set():
+                return -1
+            try:
+                reader, self._writer = os.pipe()
+            except OSError:
+                return -1  # At the fd limit, keep draining with the bounded poll.
+            try:
+                waiter.add_wakeup(reader)
+            except OSError:
+                self._wake()
+                os.close(reader)
+                return -1
+            return reader
+
+    def disarm(self, reader: int) -> None:
+        with self._lock:
+            self._wake()
+        os.close(reader)
+
+
+def _drain_stdout(proc: ProcessHandle, output: _BoundedOutputCollector, stop: DrainStop | None = None) -> None:
     """Drain ``proc.stdout`` into *output* until EOF or shortly after exit.
     ``for line in proc.stdout`` would block on ``readline()`` until EOF, and a backgrounded
     grandchild (``cmd &``, ``setsid cmd & disown``) inherits the pipe's write end — so the
@@ -580,7 +625,12 @@ def _drain_fd_select(proc, fd: int, output: _BoundedOutputCollector, decoder, st
     if waiter is None:
         return  # fd already closed
     try:
-        _drain_fd_waiter(proc, fd, waiter, output, decoder, stop)
+        wake = stop.arm(waiter) if stop is not None else -1
+        try:
+            _drain_fd_waiter(proc, fd, waiter, output, decoder, stop)
+        finally:
+            if stop is not None and wake >= 0:
+                stop.disarm(wake)
     finally:
         waiter.close()
 
@@ -591,6 +641,8 @@ def _drain_fd_waiter(proc, fd: int, waiter, output: _BoundedOutputCollector, dec
         if stop is not None and stop.is_set():
             return
         if waiter.wait(0.1):
+            if stop is not None and stop.is_set():
+                return  # wake pipe only: stdout may still be idle
             try:
                 chunk = os.read(fd, 4096)
             except (ValueError, OSError):
@@ -652,13 +704,23 @@ def _drain_fd_windows(proc, fd: int, output: _BoundedOutputCollector, decoder, s
             idle_after_exit += 1
             if idle_after_exit >= 3:
                 return
-        time.sleep(0.1)
+        if stop is None:
+            time.sleep(0.1)
+        elif stop.wait(0.1):
+            return
 
 
 def _start_drain_thread(
-        proc: ProcessHandle, output: _BoundedOutputCollector, stop: threading.Event | None = None,
+        proc: ProcessHandle, output: _BoundedOutputCollector, stop: DrainStop | None = None,
 ) -> threading.Thread:
     """Start the daemon thread running :func:`_drain_stdout`; *stop* ends it early."""
-    thread = threading.Thread(target=_drain_stdout, args=(proc, output, stop), daemon=True)
+    def drain():
+        try:
+            _drain_stdout(proc, output, stop)
+        finally:
+            if stop is not None:
+                stop.drained.set()
+
+    thread = threading.Thread(target=contextvars.copy_context().run, args=(drain,), daemon=True)
     thread.start()
     return thread

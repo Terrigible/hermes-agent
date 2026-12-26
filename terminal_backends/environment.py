@@ -31,7 +31,7 @@ from terminal_backends.environment_foreground import (
     _enter_foreground_spawn, _leave_foreground_spawn, _quiet_kill, _unregister_foreground_spawn,
 )
 from terminal_backends.environment_output import (
-    ProcessHandle, RawTextWatch, _finalize_wait_result, _new_output_collector, _start_drain_thread,
+    DrainStop, ProcessHandle, RawTextWatch, _finalize_wait_result, _new_output_collector, _start_drain_thread,
 )
 from terminal_backends.environment_session_env import (
     _SHELL_ENV_NAME_RE, _SNAP_TMP_SUFFIX, _cwd_fallback_marker, _cwd_marker, _pipe_marker, _snapshot_bootstrap_script, _split_cwd_marker,
@@ -126,10 +126,16 @@ def get_activity_callback() -> Callable[[str], None] | None:
     return getattr(_activity_callback_local, "callback", None)
 
 
-def _wait_for_drain_or_tick(drain: threading.Thread, interval: float, deadline: float, fast_until: float) -> float:
+def _wait_for_drain_or_tick(drain: threading.Thread, interval: float, deadline: float, fast_until: float,
+                            stop: DrainStop | None, owner: int | None) -> float:
     """Wake on stdout EOF, retaining bounded polls for redirects and inherited pipes."""
     delay = min(interval, max(0.0, deadline - time.monotonic()))
-    if drain.is_alive():
+    if stop is not None:
+        if stop.drained.wait_for_foreground(delay, owner):
+            return 0.0003
+        if interval < 0.002:
+            return 0.002
+    elif drain.is_alive():
         drain.join(timeout=delay)
         if not drain.is_alive():
             # EOF often beats waitpid by a few microseconds. Retry once
@@ -559,7 +565,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
         """
         if output is None:
             output = _new_output_collector(proc, bounded_capture)
-        drain_stop = threading.Event() if yield_handler is not None else None
+        drain_stop = DrainStop() if yield_handler is not None else None
         drain_thread = _start_drain_thread(proc, output, drain_stop)
         _now = time.monotonic()
         deadline = _now + timeout
@@ -585,6 +591,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     return {**self._finalize_wait_result(output, output.render(suffix="\n[Command interrupted]"), 130),
                             "hermes_interrupted": True}
                 if yield_handler is not None and consume_yield(watch_interrupt_tid):
+                    assert drain_stop is not None
                     drain_stop.set()
                     drain_thread.join(timeout=1)
                     try:
@@ -595,7 +602,7 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     if handed is not None:
                         output.close_spill()
                         return handed
-                    drain_stop.clear()
+                    drain_stop = DrainStop()
                     drain_thread = _start_drain_thread(proc, output, drain_stop)
                 if time.monotonic() >= deadline:
                     trace.timed_out()
@@ -607,7 +614,8 @@ class BaseEnvironment(LongLivedProcessMixin, ABC):
                     return {**self._finalize_wait_result(output, rendered, 124), "hermes_timed_out": True}
                 touch_activity_if_due(_activity_state, "terminal command running")
                 trace.heartbeat()
-                _poll_sleep = _wait_for_drain_or_tick(drain_thread, _poll_sleep, deadline, _fast_until)
+                _poll_sleep = _wait_for_drain_or_tick(
+                    drain_thread, _poll_sleep, deadline, _fast_until, drain_stop, watch_interrupt_tid)
         except (KeyboardInterrupt, SystemExit):
             trace.exception_exit()
             try:
