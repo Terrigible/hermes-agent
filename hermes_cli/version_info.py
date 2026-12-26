@@ -345,6 +345,7 @@ def _git_version_info(repo_dir: Path, *, include_untracked: bool = False) -> Ver
 logger = logging.getLogger(__name__)
 _cached_version_info: VersionInfo | None = None
 _RESOLVE_LOCK = threading.Lock()
+_PREFETCH_LOCK = threading.Lock()
 
 
 def _reset_version_info_cache() -> None:
@@ -402,15 +403,24 @@ def prefetch_version_info() -> None:
     """Resolve :func:`get_version_info` on a daemon thread now, so its git calls overlap the caller's
     imports instead of blocking its first reader: a gateway's runtime-status write, which every
     client start waits behind. Never raises."""
-    if _cached_version_info is not None:
+    # Reserve the worker before start(): concurrent gateway and catalog loads can
+    # both arrive before the worker reaches the resolver lock.
+    if _cached_version_info is not None or _RESOLVE_LOCK.locked() or not _PREFETCH_LOCK.acquire(blocking=False):
         return
+
     def _resolve() -> None:
         try:
             get_version_info()
         except Exception:  # health: allow BLE001 -- best effort; the first reader resolves it again
             logger.debug("version info prefetch failed", exc_info=True)
+        finally:
+            _PREFETCH_LOCK.release()
 
-    threading.Thread(target=_resolve, name="version-info-prefetch", daemon=True).start()  # health: allow HX012 -- process-wide identity, no profile scope to carry
+    try:
+        threading.Thread(target=_resolve, name="version-info-prefetch", daemon=True).start()  # health: allow HX012 -- process-wide identity, no profile scope to carry
+    except RuntimeError:
+        _PREFETCH_LOCK.release()
+        logger.debug("could not start version info prefetch", exc_info=True)
 
 
 def hermes_user_agent(product: str = "hermes-cli") -> str:

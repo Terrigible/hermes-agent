@@ -608,10 +608,19 @@ def test_full_loads_resolve_version_defaults_before_merging_and_returning(tmp_pa
     tree.mkdir()
     monkeypatch.setattr(pc, "get_catalog_dir", lambda: tree)
     monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 0)
-    monkeypatch.setattr(version_info, "prefetch_version_info", lambda: None)
+    events = []
+    monkeypatch.setattr(version_info, "prefetch_version_info", lambda: events.append("prefetch"))
     running = "2.0.0"
-    monkeypatch.setattr(plugins_manifest, "running_hermes_version", lambda: running)
+
+    def version():
+        events.append("resolve")
+        return running
+
+    monkeypatch.setattr(plugins_manifest, "running_hermes_version", version)
     shipped = _entry("shipped", tier="official", default=">=2")
+    assert pc.entry_from_mapping(shipped, "single").default is True
+    assert events == ["resolve"]
+    events.clear()
     (tree / "shipped.yaml").write_text(yaml.safe_dump(shipped))
     _fresh_cache(tmp_path, monkeypatch, {
         "generated_at": "2026-09-22T10:00:00Z",
@@ -619,9 +628,33 @@ def test_full_loads_resolve_version_defaults_before_merging_and_returning(tmp_pa
     })
 
     assert [e.default for e in pc.load_catalog_live()] == [True, True]
+    assert events[0] == "prefetch"
     assert [e.default for e in pc.load_catalog_live(include_curated=False)] == [False, True]
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 2_000_000_000)
+    older = {"generated_at": "2026-09-22T10:00:00Z", "entries": [_entry("shipped", sha="a" * 40)]}
+    [winner] = pc.entries_from_live_payload(older)
+    assert winner.sha == SHA and winner.default
     running = "1.0.0"
     assert [e.default for e in pc.load_catalog_live()] == [False, False]
+
+
+def test_offline_defaults_only_prefetch_for_eligible_version_gates(tmp_path, monkeypatch, caplog):
+    from hermes_cli import plugins_manifest, version_info
+
+    starts = []
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "fetch_live_catalog", lambda: None)
+    monkeypatch.setattr(version_info, "prefetch_version_info", lambda: starts.append(True))
+    monkeypatch.setattr(plugins_manifest, "running_hermes_version", lambda: "2.0")
+    (tmp_path / "community.yaml").write_text(yaml.safe_dump(_entry("community", default=">=2")))
+    [community] = pc.load_catalog_live()
+    assert not community.default and "ignoring default" in caplog.text and not starts
+    for name in ("one", "two"):
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(_entry(name, tier="official", default=">=2")))
+    entries = pc.load_catalog_live()
+    assert all(e.shipped_fallback for e in entries)
+    assert [e.name for e in entries if e.default] == ["one", "two"]
+    assert len(starts) == 1
 
 
 def test_get_catalog_entry_skips_unrelated_yaml_files(tmp_path, monkeypatch):

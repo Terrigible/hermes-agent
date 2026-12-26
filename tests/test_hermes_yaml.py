@@ -96,6 +96,7 @@ def test_parallel_calls_do_not_share_parser_or_emitter_state():
         data = {"index": index, "words": ["yes", "no", "on", "off", "y", "n"]}
         text = yaml.safe_dump(data, sort_keys=bool(index % 2))
         assert yaml.safe_load(text) == data
+        assert yaml.safe_load_small_document(text) == data
         assert yaml.roundtrip_yaml().load(text) == data
         return data
 
@@ -216,17 +217,40 @@ def test_text_load_keeps_spelling_and_reads_what_only_the_pure_parser_accepts():
     assert yaml.text_load("[{url: http://h}]") == [{"url": "http://h"}]
 
 
-def test_small_document_loader_matches_safe_load_across_independent_files():
+@pytest.mark.parametrize("pure", [False, True])
+def test_small_document_loader_matches_safe_load_across_independent_files(monkeypatch, pure):
     """Catalog files share a schema, never anchors, construction state or failed parses."""
+    if pure:
+        monkeypatch.setattr(yaml, "__with_libyaml__", False)
     for document in (
         "flags: [y, n, on, off, 'yes', 'no']\nversions: [012, 1:20, '1.10']",
+        "name: &name !!str 123\nalias: *name",
         "defaults: &defaults {enabled: true}\nlocal: {<<: *defaults, enabled: false}",
         "[{url: http://h}]",  # libyaml rejects this, the pure parser accepts it
         "description: >-\n  café\n  🦀\n",
         "",
     ):
         assert yaml.safe_load_small_document(document) == yaml.safe_load(document)
-    for invalid in ("key: 1\nkey: 2", "local: *defaults", "---\na\n---\nb", "!!python/tuple [1]"):
+    for invalid in ("key: 1\nkey: 2", "local: *defaults", "---\na\n---\nb", "!!python/tuple [1]", "!!str [1, 2]"):
         with pytest.raises(yaml.YAMLError):
             yaml.safe_load_small_document(invalid)
     assert yaml.safe_load_small_document("key: value") == {"key": "value"}
+
+
+@pytest.mark.skipif(not yaml.__with_libyaml__, reason="requires the C loader")
+def test_small_document_releases_c_loader_even_on_pure_fallback(monkeypatch):
+    loaders = []
+
+    class Recording(yaml._Yaml11SafeLoader):
+        def __init__(self, document):
+            super().__init__(document)
+            loaders.append(weakref.ref(self))
+
+    monkeypatch.setattr(yaml, "_Yaml11SafeLoader", Recording)
+    gc.disable()
+    try:
+        assert yaml.safe_load_small_document("key: value") == {"key": "value"}
+        assert yaml.safe_load_small_document("[{url: http://h}]") == [{"url": "http://h"}]
+        assert len(loaders) == 2 and all(ref() is None for ref in loaders)
+    finally:
+        gc.enable()

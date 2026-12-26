@@ -130,7 +130,7 @@ def safe_load_small_document(document: str) -> Any:
     loader class per call and looks up the schema on every scalar. Share only the class
     and its 1.1 rules, never a parser, constructor or anchors across documents."""
     if not __with_libyaml__:
-        return safe_load(document)
+        return _load(document, pure=True)
     try:
         loader = _Yaml11SafeLoader(document)
         loader.allow_duplicate_keys = False
