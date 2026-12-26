@@ -21,16 +21,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from agent.skill_utils import is_excluded_skill_path
 from tools import skill_revocation
-from tools.skills_guard import ScanResult, content_hash
-from tools.skills_hub_github import GitHubAuth
-from tools.skills_hub_search import unsearched_source_notice
-from tools.skills_hub_models import SkillBundle, SkillSource
 from tools.skills_hub_paths import (
     _normalize_lock_install_path, _validate_bundle_rel_path, _validate_install_parent_path, _validate_skill_name,
 )
 
-if TYPE_CHECKING:  # origin class; runtime use is via the lazy origin import
+if TYPE_CHECKING:
+    from tools.skills_guard import ScanResult
     from tools.skills_hub import HubLockFile
+    from tools.skills_hub_github import GitHubAuth
+    from tools.skills_hub_models import SkillBundle, SkillSource
 
 # Log-record parity with the origin module.
 logger = logging.getLogger("tools.skills_hub")
@@ -224,6 +223,8 @@ def install_from_quarantine(
     scan_provenance: Optional[dict[str, Any]] = None,
 ) -> Path:
     """Move a scanned skill from quarantine into the skills directory."""
+    # health: allow PLC0415 -- empty Hub checks need neither scanning nor its pattern compilation
+    from tools.skills_guard import content_hash
     from tools.skills_hub import HubLockFile, _quarantine_dir, _skills_dir, append_audit_log
     safe_skill_name = _validate_skill_name(skill_name)
     quarantine_resolved = quarantine_path.resolve()
@@ -356,12 +357,16 @@ def check_for_skill_updates(
     namespaced across registries), so a missing adapter reports "unavailable".
     """
     from tools.skills_hub import HubLockFile
-    from tools.skills_hub_search import create_source_router
     lock = lock or HubLockFile()
     installed = lock.list_installed()
     if name:
         installed = [entry for entry in installed if entry.get("name") == name]
+    if not installed:
+        return []
+    from tools.skills_hub_search import unsearched_source_notice  # health: allow PLC0415 -- skip registry imports for empty installs
     if sources is None:
+        # health: allow PLC0415 -- skip HTTP clients and registry adapters on profiles with no Hub installs
+        from tools.skills_hub_search import create_source_router
         sources = create_source_router(auth=auth)
     if installed:
         skill_revocation.refresh()

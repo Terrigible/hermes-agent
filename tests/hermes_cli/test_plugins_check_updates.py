@@ -473,7 +473,8 @@ def warm_catalog(tmp_path, monkeypatch):
     cache.parent.mkdir(exist_ok=True)
     cache.write_bytes(payload(old))
     download = Mock(return_value=payload("b" * 40))
-    monkeypatch.setattr(catalog, "_download_live_catalog", download)
+    monkeypatch.setattr(catalog, "LIVE_CATALOG_URLS", catalog.LIVE_CATALOG_URLS[:1])
+    monkeypatch.setattr(catalog, "_download_from", download)
     return plugins, download
 
 

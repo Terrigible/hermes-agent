@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 
 import pytest
 
@@ -28,7 +29,7 @@ def test_shipped_catalog_entries_are_all_valid_and_pinned():
     root = pc.get_catalog_dir()
     files = [p for p in root.glob("*.yaml") if p.name != "removed.yaml"]
     entries = pc.load_catalog()
-    assert len(entries) == len(files) >= 1
+    assert len({e.name for e in entries}) == len(entries) == len(files) >= 1
     assert all(pc._SHA_RE.match(e.sha) and e.repo.startswith("https://") for e in entries)
     assert all(e.install_identifier.startswith(e.repo) for e in entries)
 
@@ -170,14 +171,49 @@ def test_newer_in_tree_pin_outranks_a_fresh_live_cache(tmp_path, monkeypatch):
     old, new = SHA, "a" * 40
     _fresh_cache(tmp_path, monkeypatch, {"generated_at": "2026-09-22T10:00:00Z",
                                          "entries": [_entry("shared", sha=old), _entry("live-only")], "removed": []})
-    monkeypatch.setattr(pc, "load_catalog", lambda catalog_dir=None: [pc.entry_from_mapping(_entry("shared", sha=new), "t")])
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    (tmp_path / "shared.yaml").write_text(yaml.safe_dump(_entry("shared", sha=new)))
     bump_time = pc._live_generated_time({"generated_at": "2026-09-22T10:00:00Z"}) + 3600
     monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: bump_time)
     by_name = {e.name: e for e in pc.load_catalog_live()}
     assert by_name["shared"].sha == new and "live-only" in by_name
+    assert pc.get_live_catalog_entry("shared") == by_name["shared"]
     # Control: a checkout whose catalog predates the doc takes the live pin.
     monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: bump_time - 7200)
     assert {e.name: e.sha for e in pc.load_catalog_live()}["shared"] == old
+    assert pc.get_live_catalog_entry("shared").sha == old
+
+
+def test_identical_refresh_renews_both_cache_windows_without_unsettling_defaults(tmp_path, monkeypatch):
+    doc = {"entries": [_entry()]}
+    cache = _fresh_cache(tmp_path, monkeypatch, doc)
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: None)
+    _serve(monkeypatch, doc)
+    now = time.time()
+    os.utime(cache, (now - pc.LIVE_CATALOG_TTL_SECONDS + 60,) * 2)
+    settled = pc.live_cache_signature()
+    assert settled is not None
+    assert pc.fetch_live_catalog(force=True) == doc
+    with monkeypatch.context() as m:
+        m.setattr(pc.time, "time", lambda: now + pc.LIVE_CATALOG_TTL_SECONDS - 60)
+        m.setattr(pc, "_download_live_catalog", lambda *_: pytest.fail("unexpected refresh"))
+        assert pc.live_cache_signature() == settled
+        assert pc.fetch_live_catalog() == doc
+        assert pc.load_catalog_cached()[0].name == "good-plugin"
+        m.setattr(pc.time, "time", lambda: now + pc.LIVE_CATALOG_MAX_STALE_SECONDS - 60)
+        assert pc.live_cache_signature() is None
+        assert pc._stale_live_cache(cache) == doc
+        m.setattr(pc.time, "time", lambda: now + pc.LIVE_CATALOG_MAX_STALE_SECONDS + 60)
+        assert pc._stale_live_cache(cache)["entries"] == []
+    os.utime(cache, (1, 1))
+    assert pc.live_cache_signature() is None
+    assert pc.fetch_live_catalog(force=True) == doc
+    assert pc.live_cache_signature() is not None
+    changed = {"entries": [_entry("changed")]}
+    _serve(monkeypatch, changed)
+    assert pc.fetch_live_catalog(force=True) == changed
+    assert json.loads(cache.read_text()) == changed
 
 
 def test_live_cache_write_never_truncates_the_previous_copy(tmp_path, monkeypatch):
@@ -524,8 +560,6 @@ def test_an_endless_gzip_stream_that_inflates_to_nothing_stops_at_the_cap(tmp_pa
 
 def test_load_catalog_cached_merges_like_live_without_network(tmp_path, monkeypatch):
     """load_catalog_cached reuses entries_from_live_payload without HTTP and returns None past TTL."""
-    import time
-
     in_tree_dir = tmp_path / "catalog"
     in_tree_dir.mkdir()
     newer_sha = "b" * 40
@@ -557,14 +591,70 @@ def test_text_catalog_uses_current_live_pins_without_reading_tree(command, tmp_p
 
     _fresh_cache(tmp_path, monkeypatch, {"generated_at": "2026-09-22T10:00:00Z", "entries": [_entry()]})
     monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 0.0)
-    tree = pc.entry_from_mapping(_entry(title="From checkout"), "test")
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    (tmp_path / "renamed.yaml").write_text(yaml.safe_dump(_entry(title="From checkout")))
     with monkeypatch.context() as m:
         m.setattr(pc, "load_catalog", lambda: pytest.fail("read an older catalog for text output"))
         {"search": commands.cmd_search, "info": commands.cmd_info}[command]("good-plugin")
         assert "good-plugin" in capsys.readouterr().out
-    monkeypatch.setattr(pc, "load_catalog", lambda: [tree])
     commands.cmd_search("good-plugin", json_output=True)
     assert json.loads(capsys.readouterr().out)["results"][0]["title"] == "From checkout"
+
+
+def test_full_loads_resolve_version_defaults_before_merging_and_returning(tmp_path, monkeypatch):
+    from hermes_cli import plugins_manifest, version_info
+
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tree)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 0)
+    events = []
+    monkeypatch.setattr(version_info, "prefetch_version_info", lambda: events.append("prefetch"))
+    running = "2.0.0"
+
+    def version():
+        events.append("resolve")
+        return running
+
+    monkeypatch.setattr(plugins_manifest, "running_hermes_version", version)
+    shipped = _entry("shipped", tier="official", default=">=2")
+    assert pc.entry_from_mapping(shipped, "single").default is True
+    assert events == ["resolve"]
+    events.clear()
+    (tree / "shipped.yaml").write_text(yaml.safe_dump(shipped))
+    _fresh_cache(tmp_path, monkeypatch, {
+        "generated_at": "2026-09-22T10:00:00Z",
+        "entries": [_entry("shipped", tier="official"), _entry("live", tier="verified", default=">=2")],
+    })
+
+    assert [e.default for e in pc.load_catalog_live()] == [True, True]
+    assert events[0] == "prefetch"
+    assert [e.default for e in pc.load_catalog_live(include_curated=False)] == [False, True]
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 2_000_000_000)
+    older = {"generated_at": "2026-09-22T10:00:00Z", "entries": [_entry("shipped", sha="a" * 40)]}
+    [winner] = pc.entries_from_live_payload(older)
+    assert winner.sha == SHA and winner.default
+    running = "1.0.0"
+    assert [e.default for e in pc.load_catalog_live()] == [False, False]
+
+
+def test_offline_defaults_only_prefetch_for_eligible_version_gates(tmp_path, monkeypatch, caplog):
+    from hermes_cli import plugins_manifest, version_info
+
+    starts = []
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "fetch_live_catalog", lambda: None)
+    monkeypatch.setattr(version_info, "prefetch_version_info", lambda: starts.append(True))
+    monkeypatch.setattr(plugins_manifest, "running_hermes_version", lambda: "2.0")
+    (tmp_path / "community.yaml").write_text(yaml.safe_dump(_entry("community", default=">=2")))
+    [community] = pc.load_catalog_live()
+    assert not community.default and "ignoring default" in caplog.text and not starts
+    for name in ("one", "two"):
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(_entry(name, tier="official", default=">=2")))
+    entries = pc.load_catalog_live()
+    assert all(e.shipped_fallback for e in entries)
+    assert [e.name for e in entries if e.default] == ["one", "two"]
+    assert len(starts) == 1
 
 
 def test_get_catalog_entry_skips_unrelated_yaml_files(tmp_path, monkeypatch):
@@ -612,6 +702,285 @@ def test_get_catalog_entry_skips_unrelated_yaml_files(tmp_path, monkeypatch):
     assert escaped is not None and escaped.name == "esc-name"
     assert parsed == ["escaped.yaml"]
 
+    (tmp_path / "split.yaml").write_text(
+        f'name: "split-\\\n  name"\nrepo: https://github.com/o/split\nsha: {SHA}\n', encoding="utf-8")
+    (tmp_path / "unrelated-quote.yaml").write_text(
+        f'name: quote\ndescription: "a \\"quote\\""\nrepo: https://github.com/o/q\nsha: {SHA}\n', encoding="utf-8")
+    assert pc.get_catalog_entry("split-name", tmp_path).name == "split-name"
+
     parsed.clear()
     assert pc.get_catalog_entry("no-such-plugin", catalog_dir=tmp_path) is None
     assert not any(name.startswith("unrelated-") for name in parsed)
+
+
+def test_named_lookup_reads_only_its_manifest_and_supports_renamed_files(tmp_path, monkeypatch):
+    for name in ("alpha", "beta"):
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(_entry(name)), encoding="utf-8")
+    reads = []
+    read = pc._read_yaml
+    monkeypatch.setattr(pc, "_read_yaml", lambda path: reads.append(path.name) or read(path))
+    entry = pc.get_catalog_entry("beta", tmp_path)
+    assert reads == ["beta.yaml"]
+    entry.capabilities.provides_tools.clear()
+    (tmp_path / "alpha.yaml").rename(tmp_path / "custom.yaml")
+    assert pc.get_catalog_entry("alpha", tmp_path).name == "alpha"
+    assert pc.get_catalog_entry("beta", tmp_path).capabilities.provides_tools == ["t1"]
+    # Missing names hit the memoised name index without re-parsing YAML files.
+    reads.clear()
+    assert pc.get_catalog_entry("nonexistent", tmp_path) is None
+    assert reads == []
+
+
+def test_live_merge_skips_yaml_parse_for_unchanged_manifests_and_keeps_renamed_and_curated(tmp_path, monkeypatch):
+    """``entries_from_live_payload`` avoids YAML-parsing unchanged manifests while still honoring
+    newer in-tree SHAs, missing curated fields, and manifests whose filename differs from ``name``."""
+    in_tree_dir = tmp_path / "catalog"
+    in_tree_dir.mkdir()
+    newer_sha = "b" * 40
+    # Quoted keys require full parsing, but only for that manifest.
+    (in_tree_dir / "quoted.yaml").write_text(yaml.safe_dump(_entry("quoted")).replace("name:", '"name":'), encoding="utf-8")
+    # Unchanged entry: matching SHA and all curated fields present in live doc -> zero YAML parse.
+    (in_tree_dir / "same.yaml").write_text(
+        yaml.safe_dump({**_entry("same"), "onboarding": False, "title": "Same", "default": False}),
+        encoding="utf-8",
+    )
+    # Renamed file with newer SHA -> must be parsed and preferred over live.
+    (in_tree_dir / "hermes-renamed.yaml").write_text(
+        yaml.safe_dump({**_entry("renamed", sha=newer_sha), "onboarding": False, "title": "Renamed", "default": False}),
+        encoding="utf-8",
+    )
+    # Matching SHA but live doc omits curated fields -> must be parsed to backfill curated fields.
+    (in_tree_dir / "curated.yaml").write_text(
+        yaml.safe_dump({**_entry("curated"), "onboarding": True, "title": "Curated Title", "default": True}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: in_tree_dir)
+    monkeypatch.setattr(pc, "_in_tree_catalog_time", 2_000_000_000.0)
+    parsed_files: list[str] = []
+    real_read = pc._read_yaml
+    monkeypatch.setattr(pc, "_read_yaml", lambda path: parsed_files.append(path.name) or real_read(path))
+
+    payload = {
+        "generated_at": "2025-01-01T00:00:00+00:00",
+        "entries": [
+            {**_entry("same"), "onboarding": False, "title": "Same", "default": False},
+            {**_entry("renamed", sha=SHA), "onboarding": False, "title": "Old", "default": False},
+            _entry("curated"),  # lacks curated fields
+            _entry("live-only"),
+        ],
+        "removed": [],
+    }
+    merged = {e.name: e for e in pc.entries_from_live_payload(payload)}
+    assert merged["same"].sha == SHA
+    assert merged["renamed"].sha == newer_sha
+    assert merged["curated"].onboarding is True and merged["curated"].title == "Curated Title"
+    assert "live-only" in merged
+    assert "same.yaml" not in parsed_files
+    assert set(parsed_files) == {"hermes-renamed.yaml", "curated.yaml", "quoted.yaml"}
+
+
+def test_live_pin_lookup_only_parses_the_requested_plugin(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    for name in ("alpha", "beta"):
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(_entry(name, title="Local title")))
+    _fresh_cache(tmp_path, monkeypatch, {"entries": [_entry("alpha"), _entry("beta")]})
+    parsed = []
+    parse = pc.entry_from_mapping
+    monkeypatch.setattr(pc, "entry_from_mapping", lambda row, label: parsed.append(row["name"]) or parse(row, label))
+    assert pc.get_live_catalog_entry("beta").title == "Local title"
+    assert set(parsed) == {"beta"}
+
+
+def test_exact_lookup_agrees_with_catalog_on_pin_and_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: None)
+    (tmp_path / "custom.yaml").write_text(yaml.safe_dump(_entry("target", version="2")))
+    for entries in ([_entry("target", sha="a" * 40, version="1")],
+                    [_entry("target", sha="a" * 40, version="3")],
+                    [_entry("other"), _entry("target", sha="broken")], [_entry("broken", sha="bad")], []):
+        _fresh_cache(tmp_path, monkeypatch, {"entries": entries})
+        expected = next((e for e in pc.load_catalog_live() if e.name == "target"), None)
+        actual = pc.get_live_catalog_entry("target")
+        assert actual == expected
+        assert pc.find_catalog_entry_for_user("target") == expected
+        if expected is not None:
+            assert actual.shipped_fallback == expected.shipped_fallback
+    monkeypatch.setattr(pc, "fetch_live_catalog", lambda: None)
+    assert pc.get_live_catalog_entry("target").shipped_fallback
+
+
+def test_exact_lookup_uses_first_valid_pin_and_last_rows_explicit_fields(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: None)
+    (tmp_path / "target.yaml").write_text(yaml.safe_dump(_entry("target", title="Local", onboarding=True)))
+    _fresh_cache(tmp_path, monkeypatch, {"entries": [
+        _entry("target", sha="bad"), _entry("target"),
+        _entry("target", sha="b" * 40, title="", onboarding=False),
+    ]})
+    entry = pc.get_live_catalog_entry("target")
+    assert entry == pc.load_catalog_live()[0]
+    assert (entry.sha, entry.title, entry.onboarding) == (SHA, "", False)
+
+
+@pytest.mark.parametrize(("text", "header"), [
+    ("name: 'plug'  # note\r\nrepo: https://x\r\nsha: " + SHA + "\r\n", ("plug", SHA)),  # a Windows checkout
+    ("\ufeffrepo: https://x\n  name: nested\nsha: " + SHA.upper() + "\nname: plug", ("plug", SHA)),
+    ("name: one\nsha: " + SHA + "\nname: two\n", None),  # YAML decides which of two counts
+    ("name: &anchor plug\nsha: " + SHA + "\n", None),
+    ("name: plug\nsha: " + SHA + "\n---\nname: other\n", None),
+])
+def test_a_manifest_header_is_read_without_yaml_only_when_it_is_plain(tmp_path, text, header):
+    manifest = tmp_path / "plug.yaml"
+    manifest.write_bytes(text.encode("utf-8"))
+    assert pc._read_manifest_header(manifest) == header
+
+
+@pytest.mark.parametrize("tree_time", [0.0, None, 2_000_000_000.0])
+def test_search_matches_filtering_the_resolved_catalog(tmp_path, monkeypatch, tree_time):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: tree_time)
+    (tmp_path / "local.yaml").write_text(yaml.safe_dump(_entry("local", sha="b" * 40, version="2",
+                                                              description="Tree description")))
+    (tmp_path / "alias.yaml").write_text(yaml.safe_dump(_entry("shared", title="Checkout", onboarding=True)))
+    _fresh_cache(tmp_path, monkeypatch, {
+        "generated_at": "2026-09-22T10:00:00Z",
+        "entries": [_entry("local", version="1", description="Live description"),
+                    _entry("shared", onboarding=False, capabilities={"provides_tools": ["find_me"]})],
+    })
+    full = pc.load_catalog_live()
+    for query in ("TREE", "live", "Shared", "find_me", "missing", " ", ""):
+        assert pc.load_catalog_live(query=query) == pc.filter_entries(full, query)
+
+
+@pytest.mark.parametrize("tree_time", [0.0, None, 2_000_000_000.0])
+def test_a_category_is_what_filtering_the_resolved_catalog_leaves(tmp_path, monkeypatch, caplog, tree_time):
+    """Whichever source is newer: a checkout that wins a pin decides that entry's category too."""
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: tree_time)
+    for file, entry in (
+            ("becomes.yaml", _entry("becomes", sha="b" * 40, version="2", category="platform")),
+            ("leaves.yaml", _entry("leaves", sha="b" * 40, version="2", category="tools")),
+            ("alias.yaml", _entry("renamed", title="Checkout", onboarding=True, category="platform"))):
+        (tmp_path / file).write_text(yaml.safe_dump(entry))
+    _fresh_cache(tmp_path, monkeypatch, {
+        "generated_at": "2026-09-22T10:00:00Z",
+        "entries": [_entry("becomes", version="1", category="tools"), _entry("leaves", version="1", category="platform"),
+                    _entry("renamed", category="platform"), _entry("published", category="platform"), _entry("plain"),
+                    _entry("badpin", sha="bad", category="platform")],
+    })
+    full = pc.load_catalog_live()
+    for category in ("tools", "desktop", "voice", "platform"):
+        caplog.clear()
+        assert pc.load_catalog_live(category=category) == [e for e in full if e.category == category]
+    assert "sha must be a full 40-character hex commit SHA (got 'bad')" in caplog.text
+    assert pc.load_catalog_cached(category="platform") == [e for e in full if e.category == "platform"]
+
+
+def test_offline_lookup_and_narrow_live_search_skip_unrelated_manifests(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 0)
+    for name in ("target", "other"):
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(_entry(name, title="From checkout")))
+    parsed = []
+    read = pc._read_yaml
+    monkeypatch.setattr(pc, "_read_yaml", lambda path: parsed.append(path.name) or read(path))
+    monkeypatch.setattr(pc, "fetch_live_catalog", lambda: None)
+    assert pc.get_live_catalog_entry("target").shipped_fallback
+    monkeypatch.setattr(pc, "fetch_live_catalog", lambda: {
+        "generated_at": "2026-09-22T10:00:00Z", "entries": [_entry("target"), _entry("other")],
+    })
+    assert pc.load_catalog_live(query="target")[0].title == "From checkout"
+    assert pc.load_catalog_live(query="missing") == []
+    assert set(parsed) == {"target.yaml"}
+
+
+def test_narrow_search_shares_renamed_file_scan_and_keeps_live_only_hits(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 0)
+    for name in ("hit-a", "hit-b", "other"):
+        (tmp_path / f"alias-{name}.yaml").write_text(yaml.safe_dump(_entry(name, title=name)))
+    _fresh_cache(tmp_path, monkeypatch, {
+        "generated_at": "2026-09-22T10:00:00Z",
+        "entries": [_entry("hit-a"), _entry("hit-live"), _entry("hit-b"), _entry("other")],
+    })
+    scans = []
+    scan = os.scandir
+    monkeypatch.setattr(os, "scandir", lambda path: scans.append(path) or scan(path))
+    assert [e.title for e in pc.load_catalog_live(query="hit")] == ["hit-a", "", "hit-b"]
+    assert scans.count(tmp_path) == 1
+
+
+def test_cached_removals_follow_profile_and_file_changes_without_sharing_mutable_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    (tmp_path / "removed.yaml").write_text("removed:\n- name: shipped\n")
+    first = _fresh_cache(tmp_path / "a", monkeypatch, {"removed": [{"name": "one"}]})
+    os.utime(first, (1, 1))
+    second = _fresh_cache(tmp_path / "b", monkeypatch, {"removed": [{"name": "two"}]})
+    reads = []
+    loads = json.loads
+    monkeypatch.setattr(pc.json, "loads", lambda data: reads.append(data) or loads(data))
+    pc.cached_removed_entries()[-1].name = "changed"
+    assert [e.name for e in pc.cached_removed_entries()] == ["shipped", "two"]
+    assert len(reads) == 1
+    first.replace(second)
+    assert [e.name for e in pc.cached_removed_entries()] == ["shipped", "one"]
+    monkeypatch.setattr(pc, "_live_cache_path", lambda: first)
+    assert [e.name for e in pc.cached_removed_entries()] == ["shipped"]
+    second.unlink()
+    monkeypatch.setattr(pc, "_live_cache_path", lambda: second)
+    assert [e.name for e in pc.cached_removed_entries()] == ["shipped"]
+
+
+def test_published_removals_are_read_without_parsing_the_catalog(tmp_path, monkeypatch):
+    """Each process that loads an installed plugin asks for the recalls; the 7 MB document around them stays unread."""
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    _fresh_cache(tmp_path, monkeypatch, {
+        "generated_at": "2026-12-24T00:00:00Z", "entries": [{"name": "x" * 1_000_000}],
+        "removed": [{"name": "recalled", "reason": 'says "removed": [] \u00e9'}]})
+    monkeypatch.setattr(pc.json, "loads", lambda data: pytest.fail("parsed the whole catalog"))
+    assert [(e.name, e.reason) for e in pc.cached_removed_entries()] == [("recalled", 'says "removed": [] \u00e9')]
+
+
+@pytest.mark.parametrize(("document", "names"), [
+    ('{"entries": [], "removed": [{"name": "one"}], "note": "x"}', ["one"]),
+    ('{"entries": [{"name": "x", "removed": [{"name": "nested"}]}]}', []),
+    ('{"removed": [{"name": "one"}], "note": {"name": "x", "removed": [{"name": "nested"}]}}', ["one"]),
+    ('{"entries": [], "removed": [{"name": "one"}]', []),
+    ('{"entries": [], "removed": null}', []),
+], ids=["not-last", "nested-only", "nested-last", "truncated", "null"])
+def test_removals_come_only_from_the_top_level_of_any_layout(tmp_path, monkeypatch, document, names):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    _fresh_cache(tmp_path, monkeypatch, {}).write_text(document, encoding="utf-8")
+    assert [e.name for e in pc.cached_removed_entries()] == names
+
+
+def test_narrow_search_distinguishes_a_live_miss_from_an_unusable_catalog(tmp_path, monkeypatch):
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+    monkeypatch.setattr(pc, "in_tree_catalog_time", lambda: 0)
+    (tmp_path / "target.yaml").write_text(yaml.safe_dump(_entry("target")))
+    rows = [_entry("target", sha="broken")]
+    monkeypatch.setattr(pc, "fetch_live_catalog", lambda: {
+        "generated_at": "2026-09-22T10:00:00Z", "entries": rows,
+    })
+    assert pc.load_catalog_live(query="target")[0].shipped_fallback
+    rows.append(_entry("other"))
+    assert pc.load_catalog_live(query="target") == []
+
+
+def test_info_uses_one_cached_snapshot_for_entry_and_removal_notice(tmp_path, monkeypatch, capsys):
+    from hermes_cli import plugins_cmd_catalog as commands
+
+    reads = []
+    monkeypatch.setattr(pc, "get_catalog_dir", lambda: tmp_path)
+
+    def fetch(*, force=False):
+        reads.append(force)
+        return {"entries": [_entry()], "removed": [{"name": "good-plugin", "reason": "recalled"}]}
+
+    monkeypatch.setattr(pc, "fetch_live_catalog", fetch)
+    commands.cmd_info("good-plugin")
+    assert "recalled" in capsys.readouterr().out
+    assert reads == [False]
+    with pc.refresh_catalog_once():
+        pc.live_removed_list()
+    assert reads == [False, True]

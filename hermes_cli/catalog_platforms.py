@@ -55,14 +55,15 @@ def _served_env(home: Path) -> set[str]:
     return served
 
 
-def _catalog_entries(*, allow_network: bool) -> list:
-    """Live catalog when unattended network fetches are allowed; otherwise the fresh on-disk cache
-    or in-tree catalog with zero network I/O."""
-    from hermes_cli.plugin_catalog import load_catalog, load_catalog_cached, load_catalog_live
+def _platform_entries(*, allow_network: bool) -> list:
+    """The catalog's platforms: live when unattended network fetches are allowed; otherwise the fresh
+    on-disk cache or in-tree catalog with zero network I/O. Every served profile asks at gateway start, so
+    the thousands of other entries are not built for it."""
+    from hermes_cli.plugin_catalog import filter_entries, load_catalog, load_catalog_cached, load_catalog_live
     if allow_network:
-        return load_catalog_live()
-    cached = load_catalog_cached()
-    return cached if cached is not None else load_catalog()
+        return load_catalog_live(category="platform")
+    cached = load_catalog_cached(category="platform")
+    return cached if cached is not None else filter_entries(load_catalog(), "", "platform")
 
 
 def _left_core_env() -> set[str]:
@@ -74,7 +75,7 @@ def _left_core_env() -> set[str]:
     return {name for feature in LEFT_CORE if feature.platform for name in feature.enable_env}
 
 
-def pending_entries(home: Path, *, _catalog: list | None = None) -> list:
+def pending_entries(home: Path, *, _platforms: list | None = None) -> list:
     """Platform entries *home* has the credentials for and has never had installed. Read-only.
 
     An entry whose required env a platform plugin *home* already has also requires is not pending: those
@@ -88,9 +89,9 @@ def pending_entries(home: Path, *, _catalog: list | None = None) -> list:
     from hermes_cli.plugin_identity import plugin_identity
     owned = {feature.plugin for feature in LEFT_CORE}
     done = _recorded(home)
-    catalog = _catalog if _catalog is not None else _catalog_entries(allow_network=fetch_allowed(home))
-    candidates = [entry for entry in catalog
-                  if entry.category == "platform" and entry.name not in owned and entry.name not in done
+    platforms = _platforms if _platforms is not None else _platform_entries(allow_network=fetch_allowed(home))
+    candidates = [entry for entry in platforms
+                  if entry.name not in owned and entry.name not in done
                   and _configured(entry, home) and _installed_dir(home, entry) is None
                   and not _plugins_listed(home, plugin_identity(entry.name))[1]]
     served = _served_env(home) | _left_core_env() if candidates else set()
@@ -125,16 +126,12 @@ def _recover(home: Path, *, report: Callable[[str], None], seen: set[str]) -> li
     from hermes_cli.memory_provider_migration import _install_command
     try:
         allowed = fetch_allowed(home)
-        offline_catalog = None if allowed else _catalog_entries(allow_network=False)
-        entries = [entry for entry in pending_entries(home, _catalog=offline_catalog) if entry.name not in seen]
+        platforms = _platform_entries(allow_network=allowed)  # one catalog snapshot for the pass
+        entries = [entry for entry in pending_entries(home, _platforms=platforms) if entry.name not in seen]
         seen.update(entry.name for entry in entries)
         if not entries:
             return []
-        if allowed:
-            from hermes_cli.default_plugins import default_entries
-            defaults = {entry.name for entry in default_entries()}  # one catalog snapshot for the pass
-        else:
-            defaults = {entry.name for entry in _filter_defaults(offline_catalog or [])}
+        defaults = {entry.name for entry in _filter_defaults(platforms)}
         unattended = [entry for entry in entries if entry.name in defaults] if allowed else []
         for entry in entries:
             if entry in unattended:

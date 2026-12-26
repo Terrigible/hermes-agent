@@ -22,8 +22,8 @@ def test_a_second_catalog_read_parses_only_the_edited_entry(tmp_path, monkeypatc
             f"name: {name}\nrepo: https://example.invalid/{name}\nsha: {'a' * 40}\ndescription: one\n",
             encoding="utf-8")
     parsed: list[str] = []
-    real = catalog.yaml.safe_load
-    monkeypatch.setattr(catalog.yaml, "safe_load", lambda text: parsed.append(text) or real(text))
+    real = catalog.yaml.safe_load_small_document
+    monkeypatch.setattr(catalog.yaml, "safe_load_small_document", lambda text: parsed.append(text) or real(text))
 
     first = catalog.load_catalog(tmp_path)
     assert [e.name for e in first] == ["alpha", "beta", "gamma"] and len(parsed) == 3
@@ -53,7 +53,7 @@ def test_threads_reading_the_catalog_at_once_parse_each_entry_once(tmp_path, mon
             encoding="utf-8")
     parsed: list[str] = []
     first_parse = threading.Event()
-    real = catalog.yaml.safe_load
+    real = catalog.yaml.safe_load_small_document
     readers: list[threading.Thread] = []
 
     def reached_a_catalog_file(thread: threading.Thread) -> bool:
@@ -67,7 +67,7 @@ def test_threads_reading_the_catalog_at_once_parse_each_entry_once(tmp_path, mon
             wait_until(lambda: all(reached_a_catalog_file(t) for t in readers[1:]), what="the other readers")
         return real(text)
 
-    monkeypatch.setattr(catalog.yaml, "safe_load", held_parse)
+    monkeypatch.setattr(catalog.yaml, "safe_load_small_document", held_parse)
     results: list[list] = []
     readers += [threading.Thread(target=lambda: results.append(catalog.load_catalog(tmp_path))) for _ in range(3)]
     readers[0].start()
@@ -108,8 +108,8 @@ def _shipped_catalog(tmp_path, monkeypatch, names=("alpha", "beta", "gamma")):
             encoding="utf-8")
     monkeypatch.setattr(catalog, "get_catalog_dir", lambda: root)
     parsed: list[str] = []
-    real = catalog.yaml.safe_load
-    monkeypatch.setattr(catalog.yaml, "safe_load", lambda text: parsed.append(text) or real(text))
+    real = catalog.yaml.safe_load_small_document
+    monkeypatch.setattr(catalog.yaml, "safe_load_small_document", lambda text: parsed.append(text) or real(text))
     return root, parsed
 
 

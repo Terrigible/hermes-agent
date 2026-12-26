@@ -202,6 +202,7 @@ def world(request, tmp_path, monkeypatch):
     monkeypatch.setattr("pm.client.sync_venv", publish_without_environment)
     entry = _entry(repo, reviewed_sha)
     monkeypatch.setattr(pc_cat, "load_catalog", lambda catalog_dir=None: [entry])
+    monkeypatch.setattr(pc_cat, "get_catalog_entry", {entry.name: entry}.get)
     monkeypatch.setattr(pc_cat, "fetch_live_catalog", lambda **_: None)
     monkeypatch.setattr(pc_cat, "load_removed_list", lambda catalog_dir=None: [])
     return {"repo": repo, "entry": entry, "head_sha": head_sha, "plugins_dir": plugins_dir}
