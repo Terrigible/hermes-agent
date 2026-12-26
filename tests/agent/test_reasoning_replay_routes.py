@@ -66,6 +66,37 @@ def test_each_route_gets_exactly_the_carriers_it_reads(provider, base_url, model
     assert _TURN["reasoning_details"] is _DETAILS and "reasoning" in _TURN  # history untouched
 
 
+def test_a_request_resolves_its_route_once_and_the_next_request_resolves_it_again():
+    """Resolving parses the endpoint URL, so doing it per row grew with the history."""
+    from agent.turn_context import build_api_messages
+    from run_agent import AIAgent
+
+    routes = [reasoning_replay_route("chat_completions", *key) for key in (
+        ("mistral", "deepseek-r1", "https://api.mistral.ai/v1"), ("zai", "glm-5.3", "https://api.z.ai/api/paas/v4"))]
+    resolved = []
+
+    def resolve():
+        resolved.append(routes[len(resolved)])
+        return resolved[-1]
+
+    agent = AIAgent(model="m", provider="openai", api_key="unused-test-key", base_url="http://127.0.0.1:9/v1",
+                    quiet_mode=True, skip_context_files=True, skip_memory=True, save_trajectories=False)
+    agent._current_turn_timestamp, agent._reasoning_replay_route = 10_000.0, resolve
+    history = []
+    for _ in range(5):
+        history += [{"role": "user", "content": "go"}, deepcopy(_TURN),
+                    {"role": "tool", "tool_call_id": "c1", "content": "ok"}]
+    history.append({"role": "user", "content": "next"})
+
+    def carriers():
+        request, _ = build_api_messages(agent, history, current_turn_user_idx=len(history) - 1, ext_prefetch_cache="",
+                                        plugin_user_context="", active_system_prompt="")
+        return {row.get("reasoning_content") for row in request if row["role"] == "assistant"}
+
+    assert carriers() == {None} and len(resolved) == 1  # strict host: stripped from every row
+    assert carriers() == {"thought"} and len(resolved) == 2
+
+
 def test_must_echo_pads_and_aliased_gemini_keeps_its_signature():
     _, bare = _wire("deepseek", "https://api.deepseek.com/v1", "deepseek-v4-flash")
     assert bare["reasoning_content"] == " "  # DeepSeek 400s without it; "" is rejected too

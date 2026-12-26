@@ -2,15 +2,30 @@
 general request path stays healthy is only visible through ``getWebhookInfo.pending_update_count``."""
 
 import asyncio
+from contextvars import ContextVar
+from dataclasses import replace
 import logging
+from typing import Optional
 
 logger = logging.getLogger("plugins.platforms.telegram.adapter")
 
+# The polling generation whose Updater task is making the current request.
+_POLLING_GENERATION_CONTEXT: ContextVar[Optional[int]] = ContextVar("telegram_polling_generation", default=None)
+
+
+def _without_long_poll(request_data):
+    """A ``getUpdates`` *request_data* with ``timeout=0``: Telegram answers at once, with whatever is queued. An
+    idle bot's long poll answers only when its timeout runs out, 10 s after the connection was already proven."""
+    return type(request_data)([replace(p, value=0) if p.name == "timeout" else p for p in request_data._parameters])
+
 
 class TelegramPendingProbeMixin:
-    """Stuck-consumer probe for ``TelegramAdapter``'s polling heartbeat, plus the conflict quiet window."""
+    """Stuck-consumer probe for ``TelegramAdapter``'s polling heartbeat, the conflict quiet window, and the
+    getUpdates request instrumentation."""
 
+    _updates_received_total: int
     _polling_conflict_quiet_banked = 0.0  # healthy polling seconds proven in earlier generations since the last 409
+    _short_poll_generation: Optional[int] = None  # the generation whose first getUpdates must not wait for updates
 
     async def _probe_pending_updates(self, bot, probe_timeout: float) -> bool:
         """Detect a wedged or stopped getUpdates consumer via pending_update_count.
@@ -115,3 +130,52 @@ class TelegramPendingProbeMixin:
             return
         logger.warning(log_message, self.name)
         self._polling_error_task = asyncio.get_running_loop().create_task(self._handle_polling_network_error(RuntimeError(reason)))
+
+    def _observe_polling_request_result(self, request, generation, result):
+        """Record getUpdates progress from an observed do_request result (purely observational: PTB still
+        parses the untouched payload and owns any resulting exception)."""
+        status_code, payload = result
+        if generation is None or not (200 <= status_code < 300):
+            return
+        try:
+            # The request's own parser keeps health observation in agreement with PTB.
+            envelope = request.parse_json_payload(payload)
+        except Exception:
+            return
+        if isinstance(envelope, dict) and envelope.get("ok") is True and "result" in envelope:
+            if self._record_polling_progress(generation):  # ty: ignore[missing-attribute]  # TelegramAdapter mixin
+                self._record_updates_received(envelope.get("result"))
+
+    def _record_updates_received(self, result) -> None:
+        """Count updates Telegram handed us on the getUpdates wire (#102260). Only reached for the
+        accepted generation, so a late response from a fenced poll cannot inflate the backlog."""
+        if isinstance(result, list) and result:
+            self._updates_received_total += len(result)
+
+    def _instrument_polling_request(self, request):
+        """Instrument one dedicated PTB getUpdates request with progress tracking.
+
+        PTB request classes use ``__slots__`` (no ``__dict__`` on 3.13), so re-tag the instance to a thin ``__slots__ = ()``
+        subclass overriding ``do_request`` — identical layout makes the ``__class__`` swap legal; works for test doubles too.
+
+        On Python 3.13 their instances no longer carry a ``__dict__`` (the ``AbstractAsyncContextManager``
+        MRO stopped yielding one), so ``request.do_request = wrapper`` raises ``AttributeError:
+        'HTTPXRequest' object attribute 'do_request' is read-only`` and the whole Telegram connect fails
+        (#64482). It only appeared to work on Python 3.12, where those instances still had a ``__dict__``.
+        """
+        adapter = self
+
+        class _InstrumentedPollingRequest(type(request)):
+            __slots__ = ()
+
+            async def do_request(self, *args, **kwargs):
+                generation = _POLLING_GENERATION_CONTEXT.get()
+                if generation is not None and generation == adapter._short_poll_generation:
+                    adapter._short_poll_generation = None  # this generation's first poll only
+                    kwargs["request_data"] = _without_long_poll(kwargs["request_data"])
+                result = await super().do_request(*args, **kwargs)
+                adapter._observe_polling_request_result(self, generation, result)
+                return result
+
+        request.__class__ = _InstrumentedPollingRequest
+        return request

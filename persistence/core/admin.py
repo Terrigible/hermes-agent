@@ -187,8 +187,8 @@ class StoreAdmin(Protocol):
         """Release a lock :meth:`try_acquire_auto_maintenance_lock` returned."""
         ...
 
-    def backup_to(self, dst: Path, *, timeout_seconds: float = 10.0) -> bool:
-        """Write a consistent copy of the store to ``dst``; whether it completed."""
+    def backup_to(self, dst: Path, *, timeout_seconds: float = 10.0, durable: bool = True) -> bool:
+        """Write a consistent copy of the store to ``dst``; whether it completed. ``durable=False`` skips flushing ``dst`` to disk, for a caller that reads it back and deletes it."""
         ...
 
     def preflight_backup(self) -> dict:

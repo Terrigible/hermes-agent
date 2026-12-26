@@ -1,6 +1,7 @@
 """Candidate selection for resumed sessions, including Relay fronted platforms."""
 import asyncio
 import logging
+import time
 from typing import Any, Optional
 
 from gateway.config import Platform
@@ -35,6 +36,13 @@ def answers_interrupted_turn(store: Any, session_key: str, held_since: Optional[
     entry = store.lookup_by_session_key(session_key) if held_since is not None and store is not None else None
     started = getattr(entry, "resume_turn_started_at", None)
     return started is None or held_since is None or held_since >= started.timestamp()
+
+
+async def let_adapters_settle(runner: Any, settled_at: Optional[float], *, planned_restart: bool) -> None:
+    """Before a start messages a chat, wait until ``settled_at`` (``time.monotonic()``, None when nothing connected):
+    a freshly connected adapter needs a moment (helps Discord thread deliveries)."""
+    if settled_at is not None and (planned_restart or await boot_owes_a_message(runner)):
+        await asyncio.sleep(max(0.0, settled_at - time.monotonic()))
 
 
 def resume_pending_candidates(runner: Any, platform: Optional[Platform] = None) -> Optional[list]:

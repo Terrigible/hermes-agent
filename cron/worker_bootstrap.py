@@ -37,6 +37,7 @@ must stay, because ``cron.jobs`` needs dependencies before ``__main__`` can run.
 
 from __future__ import annotations
 
+import gc
 import os
 from pathlib import Path
 
@@ -51,6 +52,9 @@ def worker_bootstrap() -> None:
     """Run PM's dependency boot in the marked external worker (again after a relaunch)."""
     if not os.environ.get(WORKER_MARKER):
         return
+    # Loading this process runs ~130 collections over a heap that only grows (50-120 ms) and find
+    # next to nothing; ``finish_worker_startup()`` turns collection back on before the job runs.
+    gc.disable()
     from pm.environments import activate_dependencies
 
     from hermes_cli._startup_fast import project_root_str
@@ -67,3 +71,40 @@ def finish_worker_boot() -> None:
     import hermes_bootstrap
 
     os.environ.pop(WORKER_MARKER, None)
+
+
+def finish_worker_startup() -> None:
+    """Resume collection once everything the run needs is loaded, as ``hermes_cli.main`` does.
+
+    The loaded modules are frozen: they live as long as the process, and walking them once more at
+    interpreter exit took longer than most script-only jobs. No-op in a process whose collection
+    ``worker_bootstrap()`` did not pause.
+    """
+    if gc.isenabled():
+        return
+    from hermes_cli._startup_fast import freeze_startup_heap
+
+    freeze_startup_heap()
+    gc.enable()
+
+
+def register_owner_config_hooks() -> None:
+    """Register the bound profile's ``hooks:`` block (shell hooks + ``hooks.outbound``).
+
+    This process never ran gateway startup, so without it cron sessions silently lost those hooks
+    (#131764). Same helper the gateway uses per profile, but its module loads most of the gateway:
+    a profile that declares no hooks has nothing to register and skips it.
+    """
+    import logging
+
+    from hermes_cli.config import load_config_readonly
+
+    try:
+        if not load_config_readonly().get("hooks"):
+            return
+    except Exception:  # health: allow BLE001 -- the helper below reads it again and logs why it failed
+        logging.getLogger(__name__).debug("hooks config unreadable", exc_info=True)
+    from gateway.run_startup import GatewayStartupMixin
+
+    GatewayStartupMixin._register_config_hooks(
+        "Cron external worker: config hook registration failed", level=logging.WARNING)

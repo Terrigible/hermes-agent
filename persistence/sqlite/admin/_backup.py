@@ -175,10 +175,12 @@ class _OffThreadCopy:
         return self.thread.is_alive()
 
 
-def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> bool:
+def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0, durable: bool = True) -> bool:
     """Copy a SQLite database with the backup() API (WAL-safe consistent snapshot).
 
     Fails closed when no consistent snapshot can be made: copying only the main file loses WAL data.
+    ``durable=False`` skips flushing ``dst`` to disk, for a caller that reads it back and deletes it: a power
+    loss may then leave ``dst`` damaged.
     """
     conn = backup_conn = None
     copier: Optional[_OffThreadCopy] = None
@@ -203,6 +205,8 @@ def _safe_copy_db(src: Path, dst: Path, *, timeout_seconds: float = 10.0) -> boo
         conn = sqlite3.connect(f"{src.resolve().as_uri()}?mode=ro", uri=True, timeout=0.0,
                                check_same_thread=False)
         backup_conn = sqlite3.connect(str(dst), check_same_thread=False)
+        if not durable:
+            backup_conn.execute("PRAGMA synchronous=OFF")
         busy_deadline = time.monotonic() + max(0.0, timeout_seconds)
 
         def _check_backup_progress(status: int, _remaining: int, _total: int) -> None:
@@ -640,9 +644,9 @@ def _replace_db_file(src: Path, dst: Path, before_publish: Optional[Callable[[],
 
 
 class BackupAdmin(AdminFile):
-    def backup_to(self, dst: Path, *, timeout_seconds: float = 10.0) -> bool:
+    def backup_to(self, dst: Path, *, timeout_seconds: float = 10.0, durable: bool = True) -> bool:
         """WAL-safe snapshot of the file into ``dst``; False, with ``dst`` removed, when none can be made."""
-        return _safe_copy_db(self.db_path, dst, timeout_seconds=timeout_seconds)
+        return _safe_copy_db(self.db_path, dst, timeout_seconds=timeout_seconds, durable=durable)
 
     def preflight_backup(self) -> dict:
         """Publish an emergency snapshot beside the file; do not prune recovery files on failure."""

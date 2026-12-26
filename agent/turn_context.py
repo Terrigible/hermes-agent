@@ -35,6 +35,7 @@ from agent.review_signals import load_skill_review_count, memory_review_due
 from agent.stream_diag import turn_trace_mark
 from agent.prompt_refresh import refresh_warm_prompt
 from agent.prompt_cache_lifecycle.tier import maybe_upgrade_cache_tier
+from agent.message_sanitization import apply_reasoning_content_policy
 from agent.message_metadata import (
     PERSISTENCE_ONLY_MESSAGE_FIELDS, append_message, begin_turn_token, stamp_message_timestamp,
     TYPED_ASK, stamp_typed_ask, typed_ask_fields, typed_ask_text, REQUEST_REASONING_TOKENS, stamped_reasoning_tokens,
@@ -1862,6 +1863,8 @@ def project_request_rows(
     from agent.agent_runtime_helpers import fill_empty_non_final_wire_payload
     from agent.conversation_loop import _clone_message_for_send
 
+    # One route per request: resolving it parses the endpoint URL, and no row can change it.
+    reasoning_route = agent._reasoning_replay_route()
     api_messages, project_tool_calls = [], tool_call_projection(agent)
     for idx, msg in enumerate(canonical_messages):
         # Structural clone, NOT msg.copy(): in-place transforms below must not reach
@@ -1908,7 +1911,7 @@ def project_request_rows(
 
         # Replay stored reasoning on every carrier the active route reads (and strip the
         # rest): message_sanitization.reasoning_replay_route owns the decision.
-        agent._copy_reasoning_content_for_api(msg, api_msg)
+        apply_reasoning_content_policy(msg, api_msg, *reasoning_route)
         # finish_reason is rejected by strict APIs (e.g. Mistral).
         api_msg.pop("finish_reason", None)
         # Fill empty non-final user/assistant wire copies so the pre-call sanitizer
