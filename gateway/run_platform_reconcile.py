@@ -515,13 +515,14 @@ class GatewayPlatformReconcileMixin:
         """An installed (not bundled) plugin registers a platform the runner's config has no entry for.
         Boot's config read skips a plugin platform nobody registered yet (``Platform._missing_``), so this
         holds for one that loaded after it, and for one the profile does not configure (the reconcile then
-        finds nothing to start). Bundled platforms resolve before registering, so they never count."""
+        finds nothing to start). Bundled platforms resolve before registering, so they never count, and only
+        they register a deferred loader: reading the loaded entries spares the event loop importing them all."""
         from gateway.config import Platform
         from gateway.platform_registry import platform_registry
         bundled, _aliases = Platform._bundled_plugin_platforms()
         configured = {platform.value for platform in (getattr(getattr(self, "config", None), "platforms", None) or {})}
-        return any(entry.name not in configured and entry.name not in bundled
-                   for entry in platform_registry.plugin_entries())
+        return any(entry.source == "plugin" and entry.name not in configured and entry.name not in bundled
+                   for entry in platform_registry.loaded_entries())
 
     async def _reconcile_primary_platforms_if_changed(self, reason: str = "watcher") -> None:
         """Watcher tick: rebuild the launch profile's changed platforms when its config/.env changed."""

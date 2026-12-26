@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from agent.image_routing import build_native_content_parts
+from agent.message_sanitization import ReasoningReplayRoute
 from session_rules.turns import _durable_content
 from agent.turn_context import build_api_messages
 from gateway.session_ingress_media import capture_native_media
@@ -26,8 +27,8 @@ class _Agent:
     _current_turn_timestamp = 10_000.0
 
     @staticmethod
-    def _copy_reasoning_content_for_api(_source, _target):
-        return None
+    def _reasoning_replay_route():
+        return ReasoningReplayRoute(False, None)
 
     @staticmethod
     def _should_sanitize_tool_calls():

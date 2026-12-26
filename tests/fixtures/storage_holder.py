@@ -262,7 +262,7 @@ def drift_probe_seam():
 
 def store_copy_seam():
     """``(module, name)``: the backend's backup module and the name of the WAL-safe file copy the store admin's
-    ``backup_to`` runs (``name(src, dst, *, timeout_seconds)``, False when no snapshot could be made), for a stub
+    ``backup_to`` runs (``name(src, dst, *, timeout_seconds, durable)``, False when no snapshot could be made), for a stub
     patched where it is looked up."""
     from persistence.sqlite.admin import _backup
     return _backup, "_safe_copy_db"

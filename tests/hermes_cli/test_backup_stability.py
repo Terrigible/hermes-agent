@@ -5,6 +5,9 @@ import json
 import os
 import sqlite3
 import stat
+import zipfile
+from argparse import Namespace
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -13,6 +16,7 @@ from hermes_cli.backup import (
     BackupInProgressError,
     _atomic_output_path,
     _backup_operation_lock,
+    _run_backup_locked,
     _write_full_zip_backup,
     create_quick_snapshot,
     list_quick_snapshots,
@@ -183,12 +187,56 @@ def test_failed_automatic_backup_preserves_previous_archive(tmp_path, monkeypatc
     archive = tmp_path / "automatic.zip"
     archive.write_bytes(b"previous-valid-backup")
 
-    monkeypatch.setattr("hermes_cli.backup._safe_copy_db", lambda _src, _dst: False)
+    monkeypatch.setattr("hermes_cli.backup._safe_copy_db", lambda _src, _dst, **_kwargs: False)
     monkeypatch.setattr(*store_copy_seam(), lambda _src, _dst, **_kwargs: False)
 
     assert _write_full_zip_backup(archive, home) is None
     assert archive.read_bytes() == b"previous-valid-backup"
     assert list(tmp_path.glob(".*.partial")) == []
+
+
+def _home_with_two_databases(tmp_path) -> Path:
+    """A store file and a plain database: each kind has its own copy function."""
+    home = tmp_path / ".hermes"
+    (home / "cron").mkdir(parents=True)
+    for name in ("state.db", "cron/executions.db"):
+        with closing(sqlite3.connect(home / name)) as conn, conn:
+            conn.execute("CREATE TABLE t (x TEXT)")
+    return home
+
+
+def _record_copy_flushing(monkeypatch) -> dict[str, bool]:
+    """Source file name -> whether SQLite flushes the copy it is about to write."""
+    flushed: dict[str, bool] = {}
+    connect = sqlite3.connect
+
+    class Recording(sqlite3.Connection):
+        def backup(self, target, **kwargs):
+            source = self.execute("PRAGMA database_list").fetchone()[2]
+            flushed[Path(source).name] = target.execute("PRAGMA synchronous").fetchone()[0] != 0
+            return super().backup(target, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *args, **kwargs: connect(*args, **{"factory": Recording, **kwargs}))
+    return flushed
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_full_backup_does_not_flush_the_database_copies_it_deletes(tmp_path, monkeypatch, automatic) -> None:
+    home, archive = _home_with_two_databases(tmp_path), tmp_path / "backup.zip"
+    flushed = _record_copy_flushing(monkeypatch)
+    if automatic:
+        assert _write_full_zip_backup(archive, home) == archive
+    else:
+        monkeypatch.setattr("hermes_cli.backup._collect_external_entries", lambda: ([], []))
+        assert _run_backup_locked(Namespace(output=str(archive)), home)
+    assert flushed == {"state.db": False, "executions.db": False}
+
+
+def test_quick_snapshot_flushes_the_database_copies_it_keeps(tmp_path, monkeypatch) -> None:
+    home = _home_with_two_databases(tmp_path)
+    flushed = _record_copy_flushing(monkeypatch)
+    assert create_quick_snapshot(hermes_home=home)
+    assert flushed == {"state.db": True, "executions.db": True}
 
 
 @pytest.mark.platforms("posix")  # directory fsync is a no-op on Windows
@@ -300,3 +348,40 @@ def test_quick_snapshot_publishes_where_directories_cannot_be_fsynced(tmp_path, 
 
     assert snapshot_id is not None
     assert (home / "state-snapshots" / snapshot_id / "config.yaml").is_file()
+
+
+def test_manual_backup_logs_which_files_failed_and_why(tmp_path, monkeypatch, caplog) -> None:
+    """A nightly run's output is often gone by the time someone reads the log: a count names no file."""
+    home = _home_with_two_databases(tmp_path)
+    (home / "notes.txt").write_bytes(b"do not log this text")
+    write = zipfile.ZipFile.write
+
+    def refuse_notes(self, filename, arcname=None, *args, **kwargs):
+        if arcname == "notes.txt":
+            raise PermissionError(errno.EACCES, "Permission denied", str(filename))
+        return write(self, filename, arcname, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "write", refuse_notes)
+    monkeypatch.setattr("hermes_cli.backup._safe_copy_db", lambda _src, _dst, **_kwargs: False)
+    monkeypatch.setattr("hermes_cli.backup._collect_external_entries", lambda: ([], []))
+    with caplog.at_level("INFO", logger="hermes_cli.backup"):
+        assert _run_backup_locked(Namespace(output=str(tmp_path / "backup.zip")), home) is False
+
+    assert "status=complete" in caplog.text and "errors=2 bytes=" in caplog.text  # the existing count stays
+    [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "notes.txt: [Errno 13] Permission denied" in warning
+    assert f"{Path('cron/executions.db')}: SQLite safe copy failed" in warning
+    assert "do not log this text" not in caplog.text
+
+
+@pytest.mark.platforms("posix")  # Windows file names cannot hold a line break
+def test_a_file_name_cannot_forge_a_log_line(tmp_path, monkeypatch, caplog) -> None:
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    (home / "config.yaml").write_bytes(b"model: {}\n")
+    (home / "a\nINFO forged").write_bytes(b"x")
+    os.utime(home / "a\nINFO forged", (0, 0))  # a zip cannot store 1970, so this member fails
+    monkeypatch.setattr("hermes_cli.backup._collect_external_entries", lambda: ([], []))
+    assert _run_backup_locked(Namespace(output=str(tmp_path / "backup.zip")), home) is False
+    [warning] = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    assert "a\\nINFO forged" in warning and "\n" not in warning

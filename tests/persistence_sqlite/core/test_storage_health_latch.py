@@ -8,6 +8,7 @@ probe publish into it, and every surface below reads it.
 """
 
 import sqlite3
+from pathlib import Path
 
 import pytest
 
@@ -71,6 +72,18 @@ class TestLatch:
 
         assert note_storage_error(path, sqlite3.DatabaseError("database disk image is malformed")) is True
         assert storage_state(path) == "corrupt"
+
+    def test_a_healthy_store_is_answered_without_filesystem_work(self, tmp_path, monkeypatch):
+        """Every write asks first; the latched path is still found through another spelling of it."""
+        (tmp_path / "logs").mkdir()
+        path, alias = tmp_path / "state.db", tmp_path / "logs" / ".." / "state.db"
+        with monkeypatch.context() as healthy:
+            healthy.setattr(Path, "resolve", lambda self, strict=False: pytest.fail(f"resolved {self}"))
+            assert storage_state(path) == "ok"
+
+        assert note_storage_error(path, sqlite3.DatabaseError("database disk image is malformed")) is True
+        assert storage_state(alias) == "corrupt"
+        assert storage_state(tmp_path / "other.db") == "ok"
 
     def test_not_a_database_is_structural(self):
         assert is_structural_corruption_error(sqlite3.DatabaseError("file is not a database"))

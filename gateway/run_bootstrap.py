@@ -50,7 +50,7 @@ logger = logging.getLogger("gateway.run")
 # tests/gateway/test_stop_path_preload.py fails when a stop-path import is missing here. The last row
 # is one hop further: modules those helpers import lazily themselves on a stop (delegation interrupt,
 # storage health, browser cleanup, the tail's MCP close, the SIGTERM planned-stop check, the detached
-# restart helper's environment).
+# restart helper's environment, the adapters' sends of the shutdown notice).
 STOP_PATH_MODULES = (
     "cron.jobs", "cron.scheduler",
     "gateway.config_loader", "gateway.drain_control", "gateway.host_rendezvous", "gateway.lifecycle_ledger",
@@ -66,6 +66,7 @@ STOP_PATH_MODULES = (
     "agent.subagents.resumable", "persistence.sqlite.services", "browser.session",
     "browser.session_cloud", "browser.launcher", "tui_gateway.launch_profile_policy",
     "hermes_cli.update_pause_record", "hermes_cli.plugins_session_env", "agent.terminal_env_registry",
+    "hermes_cli.profile_channels", "gateway.platforms.base_chunking", "gateway.rich_sent_store",
 )
 
 

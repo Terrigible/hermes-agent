@@ -1158,3 +1158,19 @@ def test_a_platform_plugin_that_loaded_while_the_gateway_started_is_started(tmp_
     finally:
         platform_registry.unregister("latechat")
     assert started == ["latechat"]
+
+
+def test_watcher_start_imports_no_platform_adapter(tmp_path, monkeypatch):
+    """The late-plugin check runs on the event loop as the first messages arrive: a bundled platform nobody
+    configured keeps its adapter unimported."""
+    from gateway.config import load_gateway_config
+    from gateway.platform_registry import platform_registry
+    from gateway.run import GatewayRunner
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    runner = GatewayRunner(load_gateway_config())
+    imported: list[str] = []
+    platform_registry.register_deferred("ntfy", lambda: imported.append("ntfy"), scope=platform_registry.current_scope_key())
+    runner._running = True
+    asyncio.run(runner._start_primary_platform_watch())
+    assert not imported and "ntfy" in platform_registry.pending_names()

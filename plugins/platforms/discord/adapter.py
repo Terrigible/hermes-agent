@@ -380,29 +380,6 @@ def _abort_discord_websocket_transport(websocket: Any) -> bool:
     return True
 
 
-async def _wait_for_ready_or_bot_exit(
-    ready_event: asyncio.Event, bot_task: asyncio.Task, timeout: Optional[float],
-) -> None:
-    """Wait until Discord is ready, or surface early bot startup failure (``Bot.start()`` errors
-    would otherwise burn the full timeout on a dead task; racing preserves the exception)."""
-    ready_task = asyncio.create_task(ready_event.wait())
-    try:
-        done, _pending = await asyncio.wait(
-            {ready_task, bot_task}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED,
-        )
-        if not done:
-            raise TimeoutError
-        if bot_task in done:
-            exc = bot_task.exception()
-            if exc is not None:
-                raise exc
-            if not ready_task.done():
-                raise RuntimeError("Discord bot task exited before ready")
-        await ready_task
-    finally:
-        await cancel_task(ready_task)
-
-
 def _needs_server_members_intent(
     allowed_user_ids: set[str] | list[str] | None, allowed_role_ids: set[str] | list[str] | None,
 ) -> bool:
@@ -678,6 +655,7 @@ from plugins.platforms.discord.standalone_rest import (
 from plugins.platforms.discord.adapter_opus import load_opus_codec
 from plugins.platforms.discord.adapter_authorization import DiscordAuthorizationMixin, is_automated_message
 from plugins.platforms.discord.adapter_slash_auth import DiscordSlashAuthMixin
+from plugins.platforms.discord.adapter_ready import release_when_guilds_arrive, wait_for_ready_or_bot_exit
 from plugins.platforms.discord.adapter_live_gates import DiscordLiveGatesMixin
 from plugins.platforms.discord.adapter_command_sync import DiscordCommandSyncMixin, app_command_scopes
 from plugins.platforms.discord.adapter_thread_titles import DiscordThreadTitlesMixin, SemanticThreadRenames
@@ -1063,6 +1041,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
                         ):
                             receiver.refresh_credentials("membership change")
 
+            release_when_guilds_arrive(self._client, intents, self._ready_event)
             # Register slash commands
             if self._slash_commands:
                 # Registration walks the skill catalog on disk (#110707); keep the loop free.
@@ -1072,7 +1051,7 @@ class DiscordAdapter(DiscordLiveGatesMixin, DiscordCommandSyncMixin, DiscordAuth
             self._bot_task.add_done_callback(self._handle_bot_task_done)
             ready_timeout = _discord_ready_timeout_seconds()
             # Wait for ready, failing fast if the startup task dies first (e.g. SOCKS errors).
-            await _wait_for_ready_or_bot_exit(
+            await wait_for_ready_or_bot_exit(
                 self._ready_event, self._bot_task,
                 timeout=None if ready_timeout <= 0 else ready_timeout,
             )

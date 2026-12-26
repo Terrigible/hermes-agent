@@ -28,6 +28,7 @@ from hermes_cli.backup_atomic import _atomic_output_path, publish_private_tree
 from hermes_cli.backup_integrity import verify_sqlite_integrity
 from hermes_cli.backup_sqlite import _safe_copy_db
 from hermes_cli.backup_staging import print_backup_residue, prune_backup_staging, staged_backup_file, sweep_backup_folders, warn_legacy_backup_file
+from hermes_cli.backup_zip import BackupZipFile, _write_zip_file
 from hermes_cli.config_backend import drop_other_access, require_file_tooling, supports_file_tooling
 from hermes_cli.profiles_initialization import is_profile_staging
 from hermes_cli.import_record import protected_destination, record_plain_restore_start
@@ -54,6 +55,7 @@ from hermes_cli.backup_restore import (
     _safe_restore_db,
     _set_config_path_value,
     _validate_backup_zip,
+    display_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -355,45 +357,14 @@ def _iter_backup_files(hermes_root: Path, out_path: Path, skipped_dirs: Optional
 
 # --- SQLite safe copy ---
 
-def _snapshot_db(src: Path, dst: Path) -> bool:
+def _snapshot_db(src: Path, dst: Path, *, durable: bool = True) -> bool:
     """WAL-safe snapshot of the database *src* into *dst*: a store file through its store admin, any other database
-    with ``_safe_copy_db``; False, with *dst* removed, when none can be made."""
+    with ``_safe_copy_db``; False, with *dst* removed, when none can be made. Pass ``durable=False`` only for a
+    *dst* that is read back and deleted: it is not flushed to disk."""
     if not _is_store_file(src):
-        return _safe_copy_db(src, dst)
+        return _safe_copy_db(src, dst, durable=durable)
     admin = open_store_admin(src)
-    return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst)
-
-
-def _discard_failed_zip_members(zf: zipfile.ZipFile, filelist_len: int) -> None:
-    """Drop the member(s) created by a failed write, both from the central directory and the file.
-
-    ZipFile.write finalizes its destination member while unwinding a source-read
-    failure, so the partial bytes can otherwise become a CRC-valid archive member.
-    This runs immediately after that failed write, so the dropped bytes are the tail
-    of the file: truncate at the first dropped local header and rewind start_dir so
-    later members overwrite it. Leaving the bytes (with a valid local header) would
-    still expose a ghost member to streaming readers. Rebuilding NameToInfo from the
-    surviving file list also restores the previous entry when a duplicate name failed.
-    """
-    if len(zf.filelist) <= filelist_len:
-        return
-    offset = zf.filelist[filelist_len].header_offset
-    zf.fp.seek(offset)
-    zf.fp.truncate()
-    zf.start_dir = offset
-    del zf.filelist[filelist_len:]
-    zf.NameToInfo.clear()
-    zf.NameToInfo.update((info.filename, info) for info in zf.filelist)
-
-
-def _write_zip_file(zf: zipfile.ZipFile, path: Path, arcname: str) -> None:
-    """Write one member while keeping a failed partial write out of the central directory."""
-    filelist_len = len(zf.filelist)
-    try:
-        zf.write(path, arcname=arcname)
-    except Exception:
-        _discard_failed_zip_members(zf, filelist_len)
-        raise
+    return not isinstance(admin, AdminUnsupported) and admin.backup_to(dst, durable=durable)
 
 
 def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, out_path: Path) -> Optional[int]:
@@ -403,7 +374,7 @@ def _zip_sqlite_snapshot(zf: zipfile.ZipFile, abs_path: Path, rel_path: Path, ou
     """
     with staged_backup_file(out_path.parent, "snapshot.db") as tmp_db:
         warn_legacy_backup_file(abs_path)
-        if not _snapshot_db(abs_path, tmp_db):
+        if not _snapshot_db(abs_path, tmp_db, durable=False):  # the finished archive is what gets flushed
             return None
         _write_zip_file(zf, tmp_db, str(rel_path))
         return tmp_db.stat().st_size
@@ -447,6 +418,12 @@ def _print_capped(header: str, lines: list[str], indent: str) -> None:
         print(f"{indent}{line}")
     if len(lines) > 10:
         print(f"{indent}... and {len(lines) - 10} more")
+
+
+def _logged_errors(errors: list[str]) -> str:
+    """``<path>: <error>`` entries for one log line: at most 10, as a broken tree can fail thousands in one run."""
+    shown = "; ".join(display_text(error) for error in errors[:10])
+    return f"{shown} (+{len(errors) - 10} more)" if len(errors) > 10 else shown
 
 
 # --- Backup ---
@@ -521,7 +498,9 @@ def run_backup(args) -> bool:
 
 def _run_backup_locked(args, hermes_root: Path) -> bool:
     """Write a full backup while the cross-process backup slot is held."""
-    from hermes_cli.backup_keep_host import ROUTINES_PAUSED_LINE, routine_stores, write_paused_routines
+    routines_paused = getattr(args, "routines_paused", False)
+    if routines_paused:  # a plain backup needs none of this, and it takes about a second to load
+        from hermes_cli.backup_keep_host import ROUTINES_PAUSED_LINE, routine_stores, write_paused_routines
     out_path = _resolve_backup_output_path(args.output)
     scan_started = time.monotonic()
     logger.info("backup phase=scan status=started")
@@ -546,14 +525,13 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
         print(f"  {i}/{file_count} files ...")
         logger.info("backup phase=archive status=progress completed=%d total=%d", i, file_count)
 
-    with _atomic_output_path(out_path) as archive_path, zipfile.ZipFile(
-            archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        jobs_files = routine_stores(files_to_add) if getattr(args, "routines_paused", False) else []
+    with _atomic_output_path(out_path) as archive_path, BackupZipFile(archive_path) as zf:
+        jobs_files = routine_stores(files_to_add) if routines_paused else []
         total_bytes = _write_zip_entries(
             zf, [entry for entry in files_to_add if entry not in jobs_files], out_path, on_progress=_progress,
             track_bytes=True, on_db_failure=lambda rel: errors.append(f"{rel}: SQLite safe copy failed"),
             on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"))
-        paused = write_paused_routines(zf, jobs_files, hermes_root, errors)
+        paused = write_paused_routines(zf, jobs_files, hermes_root, errors) if routines_paused else 0
         # External memory-provider state never includes ``.db`` files in practice, so no
         # SQLite snapshot is needed; _write_zip_file still drops a failed partial member.
         for abs_path, arcname in external_to_add:
@@ -566,6 +544,8 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
     zip_size = out_path.stat().st_size
     logger.info("backup phase=archive status=complete duration_ms=%.1f files=%d errors=%d bytes=%d",
                 elapsed * 1000, file_count, len(errors), zip_size)
+    if errors:
+        logger.warning("backup phase=archive status=incomplete errors=%d skipped=%s", len(errors), _logged_errors(errors))
     print(f"\nBackup {'incomplete' if errors else 'complete'}: {out_path}\n"
           f"  Files:       {file_count}\n"
           f"  Original:    {_format_size(total_bytes)}\n"
@@ -589,7 +569,7 @@ def _run_backup_locked(args, hermes_root: Path) -> bool:
         pruned = _prune_prefixed_zips(out_path.parent, _RUN_BACKUP_PREFIX, keep, "backup")
         if pruned:
             print(f"  Pruned {pruned} older {_RUN_BACKUP_PREFIX}*.zip (keeping {keep}).")
-    if getattr(args, "routines_paused", False):  # last, so a status tail of the action carries it
+    if routines_paused:  # last, so a status tail of the action carries it
         print(f"\n{ROUTINES_PAUSED_LINE}{paused}")
     return not errors
 
@@ -1943,11 +1923,6 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
 
     errors: list[str] = []
 
-    def _capped_errors() -> str:
-        # Cap the logged list: a broken tree can fail thousands of entries in one run.
-        shown = "; ".join(errors[:10])
-        return f"{shown} (+{len(errors) - 10} more)" if len(errors) > 10 else shown
-
     # Salvage name keeps an incomplete archive out of normal retention (otherwise the next
     # complete run would prune the last complete backups by count) and, because the partial is
     # published straight there, never clobbers a previous good backup at ``out_path``. A run where
@@ -1967,8 +1942,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
 
     archive_started = time.monotonic()
     try:
-        with _atomic_output_path(out_path, _publish_path) as archive_path, zipfile.ZipFile(
-                archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        with _atomic_output_path(out_path, _publish_path) as archive_path, BackupZipFile(archive_path) as zf:
             _write_zip_entries(
                 zf, files_to_add, out_path, on_db_failure=_db_failure, track_bytes=False,
                 on_error=lambda rel, exc: errors.append(f"{rel}: {exc}"),
@@ -1980,7 +1954,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
         return None
 
     if published is None:
-        logger.warning("Full-zip backup: every entry failed, nothing salvaged: %s", _capped_errors())
+        logger.warning("Full-zip backup: every entry failed, nothing salvaged: %s", _logged_errors(errors))
         return None
     zip_size = published.stat().st_size
     if published != out_path:
@@ -1988,7 +1962,7 @@ def _write_full_zip_backup_locked(out_path: Path, hermes_root: Path, extra: list
             "automatic backup phase=archive status=incomplete duration_ms=%.1f files=%d errors=%d "
             "bytes=%d salvage=%s skipped=%s",
             (time.monotonic() - archive_started) * 1000, len(files_to_add), len(errors), zip_size,
-            salvage_path, _capped_errors())
+            salvage_path, _logged_errors(errors))
         return None
 
     logger.info("automatic backup phase=archive status=complete duration_ms=%.1f files=%d bytes=%d",

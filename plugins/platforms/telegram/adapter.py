@@ -12,7 +12,6 @@ import os
 import html as _html
 import re
 import time
-from contextvars import ContextVar
 from datetime import datetime, timezone, UTC
 from weakref import WeakValueDictionary
 from typing import Any, Awaitable, Callable, Coroutine, Dict, Iterator, List, Optional, Set
@@ -197,7 +196,7 @@ from plugins.platforms.telegram.telegram_entities import (
 from plugins.platforms.telegram.telegram_held_inbound import TelegramHeldInboundMixin
 from plugins.platforms.telegram.telegram_ingress import TelegramContactMixin, venue_lines
 from plugins.platforms.telegram.telegram_replacement import TelegramReplacementMixin
-from plugins.platforms.telegram.telegram_polling_probe import TelegramPendingProbeMixin
+from plugins.platforms.telegram.telegram_polling_probe import _POLLING_GENERATION_CONTEXT, TelegramPendingProbeMixin
 from plugins.platforms.telegram.telegram_intake import effective_update_message
 from plugins.platforms.telegram.telegram_live_gates import authorization_ready, env_allowlist_decision, refresh_telegram_gates
 from plugins.platforms.telegram.telegram_media_group import (
@@ -395,7 +394,6 @@ _TEXT_SEND_DEADLINE = 30.0
 # On expiry the upload task is cancelled and abandoned inside `_chat_send_lock` (awaiting it would re-hang the
 # lock on the wedged socket this bounds). On-disk payloads widen it with size: telegram_media_budget.py.
 _MEDIA_SEND_DEADLINE = 300.0
-_POLLING_GENERATION_CONTEXT: ContextVar[Optional[int]] = ContextVar("telegram_polling_generation", default=None)
 
 
 class _PollingLifecycleAbort(RuntimeError):
@@ -1591,52 +1589,6 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         mark_send_path_recovered(self)
         return True
 
-    def _observe_polling_request_result(self, request, generation, result):
-        """Record getUpdates progress from an observed do_request result (purely observational: PTB still
-        parses the untouched payload and owns any resulting exception)."""
-        status_code, payload = result
-        if generation is None or not (200 <= status_code < 300):
-            return
-        try:
-            # The request's own parser keeps health observation in agreement with PTB.
-            envelope = request.parse_json_payload(payload)
-        except Exception:
-            return
-        if isinstance(envelope, dict) and envelope.get("ok") is True and "result" in envelope:
-            if self._record_polling_progress(generation):
-                self._record_updates_received(envelope.get("result"))
-
-    def _record_updates_received(self, result) -> None:
-        """Count updates Telegram handed us on the getUpdates wire (#102260). Only reached for the
-        accepted generation, so a late response from a fenced poll cannot inflate the backlog."""
-        if isinstance(result, list) and result:
-            self._updates_received_total += len(result)
-
-    def _instrument_polling_request(self, request):
-        """Instrument one dedicated PTB getUpdates request with progress tracking.
-
-        PTB request classes use ``__slots__`` (no ``__dict__`` on 3.13), so re-tag the instance to a thin ``__slots__ = ()``
-        subclass overriding ``do_request`` — identical layout makes the ``__class__`` swap legal; works for test doubles too.
-
-        On Python 3.13 their instances no longer carry a ``__dict__`` (the ``AbstractAsyncContextManager``
-        MRO stopped yielding one), so ``request.do_request = wrapper`` raises ``AttributeError:
-        'HTTPXRequest' object attribute 'do_request' is read-only`` and the whole Telegram connect fails
-        (#64482). It only appeared to work on Python 3.12, where those instances still had a ``__dict__``.
-        """
-        adapter = self
-
-        class _InstrumentedPollingRequest(type(request)):
-            __slots__ = ()
-
-            async def do_request(self, *args, **kwargs):
-                generation = _POLLING_GENERATION_CONTEXT.get()
-                result = await super().do_request(*args, **kwargs)
-                adapter._observe_polling_request_result(self, generation, result)
-                return result
-
-        request.__class__ = _InstrumentedPollingRequest
-        return request
-
     async def _start_polling_once(
         self, app, *, drop_pending_updates: bool, error_callback, abandon_app_on_timeout: bool = False,
         schedule_verifier: bool = True) -> tuple[int, asyncio.Event]:
@@ -1647,6 +1599,8 @@ class TelegramAdapter(TelegramContactMixin, TelegramHeldInboundMixin, TelegramRe
         generation, progress = self._begin_polling_generation()
         if not self._polling_progress_accepting:
             raise _PollingLifecycleAbort("Telegram polling teardown started")
+        # Without a verifier a readiness gate waits for this generation's first poll: have it answer at once.
+        self._short_poll_generation = None if schedule_verifier else generation
 
         def _generation_error_callback(error: Exception) -> None:
             if self._teardown_started or generation != self._polling_generation or error_callback is None:

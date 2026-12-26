@@ -137,6 +137,11 @@ def _validation_error(message: str, *, path: str, constraint: str, parameters: A
         hint="Retry tool_call with 'arguments' matching the parameters schema above.")
 
 
+# Tool name -> the parameters schema last found well-formed. Checking a schema against the JSON Schema
+# metaschema costs far more than checking the arguments, and every bridge call is validated twice.
+_well_formed_schemas: dict[str, Any] = {}
+
+
 def validate_deferred_call_args(name: str, args: dict[str, Any]) -> Optional[str]:
     """Validate ``tool_call`` arguments against the deferred tool's schema. Models invoke
     deferred tools "blind" (schema unseen) and omit required args; without this, the opaque
@@ -187,7 +192,9 @@ def validate_deferred_call_args(name: str, args: dict[str, Any]) -> Optional[str
             logger.debug("jsonschema unavailable; keeping required-only validation for %s", name)
             return None
         validator_cls = validator_for(validation_schema)
-        validator_cls.check_schema(validation_schema)
+        if _well_formed_schemas.get(name) != validation_schema:
+            validator_cls.check_schema(validation_schema)
+            _well_formed_schemas[name] = validation_schema
         errors = validator_cls(validation_schema).iter_errors(candidate_args)
         entry = _registry.get_entry(name)
         if entry is not None and _registry.is_builtin(entry):

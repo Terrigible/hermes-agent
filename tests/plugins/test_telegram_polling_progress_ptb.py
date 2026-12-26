@@ -1,6 +1,7 @@
 """Integration coverage for polling progress against the installed PTB runtime."""
 
 import asyncio
+import json
 
 import pytest
 pytest.importorskip("telegram", reason="python-telegram-bot not installed")
@@ -345,4 +346,53 @@ async def test_network_recovery_stop_skips_read_receipt_without_refetch_warning(
         if app.updater.running:
             await app.updater.stop()
         await _cancel_task(adapter._polling_progress_verifier_task)
+        await app.shutdown()
+
+
+class _IdleQueueRequest(_GetUpdatesRequest):
+    """Telegram's side of ``getUpdates``: queued updates answer at once, an empty queue holds a long poll open."""
+
+    def __init__(self, *updates):
+        super().__init__()
+        self.updates = list(updates)
+        self.timeouts = []
+        self.long_poll_open = asyncio.Event()
+
+    async def do_request(self, url, method, request_data=None, **_kwargs):
+        timeout = request_data.parameters["timeout"]
+        self.timeouts.append(timeout.total_seconds() if hasattr(timeout, "total_seconds") else timeout)
+        batch, self.updates = self.updates, []
+        if self.timeouts[-1] and not batch:
+            self.long_poll_open.set()
+            await self.block.wait()
+        return 200, json.dumps({"ok": True, "result": batch}).encode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queued", ([], [{"update_id": 41}]), ids=("idle", "queued-updates"))
+async def test_cold_start_is_ready_without_waiting_out_an_idle_long_poll(queued):
+    """An idle bot's first long poll answers only when it times out, which held every cold start for 10 s.
+    The first poll answers at once and still hands over what was queued; the next one is a long poll."""
+    adapter = TelegramAdapter(PlatformConfig(enabled=True, token="123456:test-token"))
+    polling_request = _IdleQueueRequest(*queued)
+    app = (
+        tg_adapter.Application.builder()
+        .token("123456:test-token")
+        .request(_GeneralRequest())
+        .get_updates_request(adapter._instrument_polling_request(polling_request))
+        .build()
+    )
+    adapter._app = app
+    await app.initialize()
+    try:
+        assert await asyncio.wait_for(adapter._start_polling_resilient(
+            drop_pending_updates=False, error_callback=None, require_progress=True), timeout=5)
+        await asyncio.wait_for(polling_request.long_poll_open.wait(), timeout=5)
+        assert polling_request.timeouts[0] == 0
+        assert all(polling_request.timeouts[1:])
+        assert [app.update_queue.get_nowait().update_id for _ in queued] == [u["update_id"] for u in queued]
+    finally:
+        polling_request.block.set()
+        if app.updater.running:
+            await app.updater.stop()
         await app.shutdown()
