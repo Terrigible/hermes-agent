@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli import update_cmd
+from tests.hermes_cli.test_update_pause_checkout_moves import bare_upstream
 from tests.hermes_cli.test_update_target_identity import git, update_tree
 
 
@@ -40,11 +41,12 @@ def prepare(root, *, is_fork=False):
     )
 
 
-def pull(plan, **kwargs):
+def pull(plan):
     return update_cmd._pull_updates(
         ["git"], "main", plan.auto_stash_ref, prompt_for_restore=False,
         gw_input_fn=None, discard_local_changes=False, keep_stash=False,
-        pre_sync_sha=plan.pre_sync_sha, rollback_branch=plan.rollback_branch, **kwargs,
+        pre_sync_sha=plan.pre_sync_sha, rollback_branch=plan.rollback_branch,
+        upstream_check=plan.upstream_check,
     )
 
 
@@ -175,7 +177,8 @@ def test_fork_sync_after_stale_branch_repair(checkout, monkeypatch, upstream_res
     upstream_tip = git(root, "rev-parse", "HEAD")
     git(root, "checkout", "-q", "--detach", upstream_tip)
     git(root, "branch", "-f", "main", old)
-    plan = prepare(root)
+    bare_upstream(root, root.parent, upstream_tip)
+    plan = prepare(root, is_fork=True)
 
     def sync(*args, **kwargs):
         assert git(root, "rev-parse", "HEAD") == tip
@@ -190,10 +193,10 @@ def test_fork_sync_after_stale_branch_repair(checkout, monkeypatch, upstream_res
     monkeypatch.setattr(update_cmd._m(), "_sync_with_upstream_if_needed", sync)
     if upstream_result in {"wrong-branch", "reverted"}:
         with pytest.raises(SystemExit) as exc:
-            pull(plan, sync_upstream=True)
+            pull(plan)
         assert exc.value.code == 1
     else:
-        request = complete(plan, pull(plan, sync_upstream=True), monkeypatch)
+        request = complete(plan, pull(plan), monkeypatch)
         assert request["expected_sha"] == (upstream_tip if upstream_result == "original" else tip)
         assert git(root, "rev-parse", "main") == (upstream_tip if upstream_result == "original" else tip)
         assert git(root, "rev-parse", "--abbrev-ref", "HEAD") == "main"
@@ -207,17 +210,12 @@ def test_early_fork_sync_without_push_still_completes(checkout, monkeypatch):
     git(root, "checkout", "-q", "--detach", tip)
     git(root, "branch", "-f", "main", tip)
 
-    def sync(*args, **kwargs):
-        git(root, "merge", "--ff-only", upstream_tip)
-        # Successful local sync need not push the new SHA to origin.
-        return True
-
-    monkeypatch.setattr(update_cmd._m(), "_sync_with_upstream_if_needed", sync)
+    bare_upstream(root, root.parent, upstream_tip)
     plan = prepare(root, is_fork=True)
     assert plan.upstream_checked
     assert git(root, "rev-parse", "HEAD") == upstream_tip
     assert git(root, "rev-parse", "origin/main") == tip
-    request = complete(plan, pull(plan, sync_upstream=True), monkeypatch)
+    request = complete(plan, pull(plan), monkeypatch)
     assert request["expected_sha"] == upstream_tip
 
 
@@ -261,17 +259,13 @@ def test_fork_sync_round_trip_is_not_misclassified_as_noop(tmp_path, monkeypatch
     git(root, "update-ref", "refs/remotes/origin/main", fork_tip)
     git(root, "update-ref", "refs/remotes/upstream/main", upstream_tip)
 
+    bare_upstream(root, root.parent, upstream_tip)
     plan = prepare(root, is_fork=True)
     assert plan.commit_count != 0
     assert plan.pre_sync_sha == upstream_tip
     assert git(root, "rev-parse", "HEAD") == old
 
-    def sync_upstream(*_args, **_kwargs):
-        git(root, "merge", "--ff-only", "refs/remotes/upstream/main")
-        return True
-
-    monkeypatch.setattr(update_cmd._m(), "_sync_with_upstream_if_needed", sync_upstream)
-    pull(plan, sync_upstream=True)
+    pull(plan)
 
     assert git(root, "rev-parse", "HEAD") == upstream_tip
     assert git(root, "rev-parse", "main") == upstream_tip

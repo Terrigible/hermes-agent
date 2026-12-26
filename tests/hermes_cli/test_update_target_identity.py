@@ -13,7 +13,7 @@ import urllib.request
 
 import pytest
 
-from hermes_cli import main as cli_main, update_cmd, update_receipt
+from hermes_cli import main as cli_main, update_cmd, update_cmd_commit, update_cmd_posix_pause, update_custody, update_receipt
 from hermes_cli.update_inventory import UpdatePlan
 from hermes_cli.update_cmd import _sync_with_upstream_if_needed
 
@@ -56,6 +56,7 @@ def update_tree(tmp_path, monkeypatch):
     newer = git(origin, 'rev-parse', 'HEAD')
 
     monkeypatch.setattr(cli_main, 'PROJECT_ROOT', clone)
+    monkeypatch.setattr('hermes_cli.update_owning_install.retarget_to_owning_install', lambda *_: None)
     monkeypatch.setattr(update_receipt, '_code_identity', lambda **_: {'commit': base})
     monkeypatch.setattr(cli_main, '_run_pre_update_backup', lambda *_: 'release-snapshot')
     monkeypatch.setattr(cli_main, '_pause_windows_gateways_for_update', lambda *, force=False: None)
@@ -86,6 +87,72 @@ def update_tree(tmp_path, monkeypatch):
                            check=False, plan=False, gateway=False, install_id=False, set_channel=None)
     return SimpleNamespace(origin=origin, clone=clone, base=base, wanted=wanted, newer=newer,
                            args=args, resumed=resumed, requests=requests, plans=plans)
+
+
+@pytest.mark.platforms('posix')
+@pytest.mark.parametrize('case', ['fork-ahead', 'switch-branch', 'upstream-only', 'unavailable', 'current'])
+def test_fork_comparison_finishes_before_gateway_pause(update_tree, monkeypatch, case):
+    t = update_tree
+    t.args.channel = 'main'
+    applied = []
+
+    def sync(*args, **kwargs):
+        applied.append(kwargs['check'].target)
+        return _sync_with_upstream_if_needed(*args, **kwargs)
+
+    monkeypatch.setattr(cli_main, '_sync_with_upstream_if_needed', sync)
+    upstream = t.origin.parent / 'upstream'
+    git(t.origin.parent, 'clone', '-q', str(t.origin), str(upstream))
+    git(t.clone, 'remote', 'add', 'upstream', str(upstream))
+    if case != 'switch-branch':
+        git(t.clone, 'checkout', '-q', 'main')
+    if case == 'unavailable':
+        upstream.rename(upstream.with_name('offline'))
+    elif case in {'fork-ahead', 'current'}:
+        git(upstream, 'reset', '--hard', t.base)
+        if case == 'current':
+            git(t.origin, 'reset', '--hard', t.base)
+    else:
+        git(t.origin, 'reset', '--hard', t.base if case == 'upstream-only' else t.wanted)
+
+    events = []
+    run_git = update_custody.run_git
+    preflight = update_cmd_commit.target_syntax_error
+
+    def observe_git(cmd, args, **kwargs):
+        if args[:2] == ['fetch', 'upstream']:
+            events.append('fetch')
+        result = run_git(cmd, args, **kwargs)
+        if args[0] == 'rev-list' and any('refs/remotes/origin/main' in arg for arg in args):
+            events.append('compare')
+        return result
+
+    def observe_preflight(cmd, root, target, paths):
+        result = preflight(cmd, root, target, paths)
+        if target == t.newer:
+            events.append('preflight')
+        return result
+
+    monkeypatch.setattr(update_custody, 'run_git', observe_git)
+    monkeypatch.setattr(update_cmd_commit, 'target_syntax_error', observe_preflight)
+    monkeypatch.setattr(update_cmd_posix_pause, '_pause', lambda token: events.append('pause'))
+    cli_main.cmd_update(t.args)
+    assert applied == ([t.newer] if case in {'switch-branch', 'upstream-only'} else [])
+    assert events.count('fetch') == 1
+    if case == 'current':
+        assert 'pause' not in events
+        assert t.requests[0]['expected_sha'] == git(t.clone, 'rev-parse', 'HEAD') == t.base
+        assert t.requests[0]['completion_message'] == '✓ Already up to date!'
+        return
+    assert events.index('fetch') < events.index('pause')
+    if case != 'unavailable':
+        assert events.index('compare') < events.index('pause')
+        assert 'compare' not in events[events.index('pause'):]
+    if case in {'switch-branch', 'upstream-only'}:
+        assert events.count('preflight') == 1
+        assert events.index('preflight') < events.index('pause')
+    assert git(t.clone, 'rev-parse', 'HEAD') == t.newer
+    assert t.requests[0]['expected_sha'] == t.newer
 
 
 def _publish_stable(monkeypatch, t):
