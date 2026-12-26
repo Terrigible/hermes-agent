@@ -112,6 +112,10 @@ def _teardown_env(env: Any, task_id: str, *, force_remove: Optional[bool] = None
 
 def _clear_file_ops_cache(task_id: str) -> None:
     """Invalidate the file_ops cache entry so ShellFileOperations can't reference a dead sandbox."""
+    # The tool and its trackers import the ledger. Only the ledger can have
+    # state before the tool loads (e.g. reads recorded by a subagent).
+    if "tools.builtin.files.state" not in sys.modules:
+        return
     try:
         from tools.builtin.files.tool import clear_file_ops_cache
         clear_file_ops_cache(task_id)

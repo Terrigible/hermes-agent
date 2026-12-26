@@ -9,6 +9,7 @@ closed after ``lifetime_seconds`` and its poller kept polling the closed environ
 
 from __future__ import annotations
 
+import threading
 import time
 
 import pytest
@@ -20,6 +21,37 @@ from terminal_backends.lifecycle import _cleanup_inactive_envs, _evict_environme
 
 RAW_ID = "20261014_014945_b75b1f"
 ENV_KEY = f"session:{RAW_ID}"
+
+
+def test_idle_reaper_shutdown_wakes_the_timer_and_allows_restart(monkeypatch):
+    """Simulate one timer expiry, then stop each worker while it waits for the next."""
+    idle = threading.Event()
+    sweeps = []
+    wakeups = []
+
+    class SweepTimer(threading.Event):
+        def wait(self, timeout=None):
+            if len(sweeps) == 1:
+                return False
+            idle.set()
+            stopped = super().wait(timeout)
+            wakeups.append(stopped)
+            return stopped
+
+    monkeypatch.setattr(tt, "_cleanup_stop", SweepTimer())
+    monkeypatch.setattr(tt, "_get_env_config", lambda: {"lifetime_seconds": 300})
+    monkeypatch.setattr(tt, "_cleanup_inactive_envs", sweeps.append)
+    for _ in range(2):
+        idle.clear()
+        sweeps.clear()
+        tt._start_cleanup_thread()
+        try:
+            assert idle.wait(5)
+        finally:
+            tt._stop_cleanup_thread()
+        assert not tt._cleanup_thread.is_alive()
+        assert sweeps == [300, 300]
+    assert wakeups == [True, True]
 
 
 class _PolledForever(BaseException):
@@ -286,3 +318,26 @@ def test_settlement_keeps_a_success_published_after_its_snapshot(registry, env, 
     assert _completions(registry) == [success]
     assert _receipt(session) == success
     assert settled == 0
+
+
+def test_terminal_cleanup_does_not_load_unused_file_tools(tmp_path):
+    """Terminal-only tasks have no file state, but a standalone ledger can predate the tools."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = """
+import sys
+from terminal_backends.lifecycle import cleanup_vm
+cleanup_vm("unused")
+assert "tools.builtin.files.tool" not in sys.modules
+
+from tools.builtin.files.state import get_ledger
+ledger = get_ledger()
+ledger.record_read("reader", sys.argv[1], mtime=1.0)
+assert ledger.known_reads("reader")
+cleanup_vm("reader")
+assert not ledger.known_reads("reader")
+"""
+    subprocess.run([sys.executable, "-c", code, str(tmp_path / "sample")], check=True,
+                   cwd=Path(__file__).resolve().parents[2])
