@@ -31,6 +31,10 @@ class FdWaiter:
             self._selector.close()
             raise
 
+    def add_wakeup(self, fd: int) -> None:
+        """Also wake on a cancellation pipe. Check cancellation before reading the stream."""
+        self._selector.register(fd, selectors.EVENT_READ)
+
     def wait(self, timeout_s: float) -> bool:
         """True as soon as the fd is readable (EOF and hangup included), False when
         *timeout_s* elapses idle."""

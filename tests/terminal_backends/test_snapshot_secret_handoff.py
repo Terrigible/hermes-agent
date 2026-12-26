@@ -8,18 +8,139 @@ run the real local backend and real bash, and read the file itself.
 
 from __future__ import annotations
 
+import errno
 import glob
 import os
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from terminal_backends import local_secret_handoff
 from terminal_backends.environment import shell_state_scope
 from terminal_backends.local import LocalEnvironment
+from terminal_backends.local_secret_handoff import SecretHandoff, join_secret_reader
 from tests.waiting import wait_until
 
 pytestmark = pytest.mark.platforms("posix")
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3], ids=["restore", "dump", "wakeup"])
+def test_failed_shell_setup_closes_already_open_descriptors(monkeypatch, tmp_path, fail_at):
+    environment = LocalEnvironment(cwd=str(tmp_path), timeout=10)
+    token = environment._secret_dump_args()["secret_fd"]
+    acquired = []
+    calls = 0
+
+    def open_file(*args):
+        fd = os.open(*args)
+        acquired.append(fd)
+        return fd
+
+    def pipe():
+        nonlocal calls
+        calls += 1
+        if calls == fail_at:
+            raise OSError(errno.EMFILE, "Too many open files")
+        pair = os.pipe()
+        acquired.extend(pair)
+        return pair
+
+    files = SimpleNamespace(**vars(os))
+    files.open, files.pipe = open_file, pipe
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(local_secret_handoff, "os", files)
+            with pytest.raises(OSError) as error:
+                environment._run_bash(f"true # {token}")
+        assert error.value.errno == errno.EMFILE
+        assert acquired
+        for fd in acquired:
+            with pytest.raises(OSError) as closed:
+                os.fstat(fd)
+            assert closed.value.errno == errno.EBADF
+    finally:
+        environment.cleanup()
+
+
+def test_interrupted_start_leaves_the_running_reader_its_descriptors(monkeypatch, tmp_path):
+    handoff = SecretHandoff()
+    entered, release = threading.Event(), threading.Event()
+    collect = handoff._collect
+    start = threading.Thread.start
+    workers = []
+    owned = []
+
+    def paused(read_fd, path, generation, wake_fd):
+        owned.extend([read_fd, wake_fd])
+        entered.set()
+        release.wait(5)
+        collect(read_fd, path, generation, wake_fd)
+
+    def interrupt(worker):
+        workers.append(worker)
+        start(worker)
+        assert entered.wait(5)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(handoff, "_collect", paused)
+    monkeypatch.setattr(threading.Thread, "start", interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            handoff.start_reader(str(tmp_path / "snapshot"), "gen")
+        for fd in owned:
+            os.fstat(fd)  # still owned by the paused collector
+    finally:
+        release.set()
+        workers[0].join(5)
+    assert not workers[0].is_alive()
+
+
+def test_interrupted_start_releases_a_blocked_restore_writer(monkeypatch):
+    start = threading.Thread.start
+    workers = []
+    pair = os.pipe()
+    files = SimpleNamespace(**vars(os))
+    files.pipe = lambda: pair
+
+    def interrupt(worker):
+        workers.append(worker)
+        start(worker)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(local_secret_handoff, "os", files)
+    monkeypatch.setattr(threading.Thread, "start", interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            local_secret_handoff._pipe_with(b"x" * (1024 * 1024))
+        try:
+            os.fstat(pair[0])
+        except OSError as exc:
+            assert exc.errno == errno.EBADF
+        else:
+            os.close(pair[0])
+            pytest.fail("an abandoned read end can strand the writer")
+    finally:
+        workers[0].join(5)
+    assert not workers[0].is_alive()
+
+
+@pytest.mark.parametrize("terminated", [False, True])
+def test_shell_exit_with_another_writer_keeps_only_complete_dumps(tmp_path, terminated):
+    handoff = SecretHandoff()
+    writer, reader = handoff.start_reader(str(tmp_path / "snapshot"), "gen")
+    proc = SimpleNamespace(_hermes_secret_reader=reader, poll=lambda: 0)
+    try:
+        # The direct child has exited but a descendant still owns the write end.
+        os.write(writer, b'TEST_TOKEN=declare -x TEST_TOKEN="sample"\0' + (b"\0" if terminated else b""))
+        join_secret_reader(proc)
+        assert not reader.is_alive()
+        assert handoff.names() == ({"TEST_TOKEN"} if terminated else set())
+        assert not os.get_inheritable(writer)  # only the intended shell receives it via pass_fds
+    finally:
+        os.close(writer)
+        reader.join(5)
 
 
 def _snapshot_text(env: LocalEnvironment) -> str:
