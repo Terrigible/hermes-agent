@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from scripts.run_tests_pooled import (
     ISOLATED_FILES,
     plan_pooled_batches,
@@ -71,7 +73,8 @@ def test_plan_pooled_batches_quarantines_isolated_and_reload_mutators(tmp_path):
     assert {p.name for p in batches[0]} == {"test_normal_a.py", "test_normal_b.py"}
 
 
-def test_pooled_runner_executes_batches_records_durations_and_reports_failures(tmp_path):
+def _runner_repo(tmp_path: Path) -> Path:
+    """A temp checkout holding the real runner and a conftest wired to the real pooled hooks."""
     real = Path(__file__).resolve().parents[2]
     root = tmp_path / "repo"
     scripts_dir = root / "scripts"
@@ -81,26 +84,41 @@ def test_pooled_runner_executes_batches_records_durations_and_reports_failures(t
     shutil.copytree(real / "scripts" / "run_tests", scripts_dir / "run_tests", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy2(real / "scripts" / "ci" / "list_os_marked_tests.py", scripts_dir / "ci")
 
-    # Root + subdirectory with its own conftest fixture + pooled hooks wiring.
     tests_dir = root / "tests"
-    sub_dir = tests_dir / "pkg" / "deep"
-    sub_dir.mkdir(parents=True)
     (tests_dir / "_fixtures").mkdir(parents=True)
     (tests_dir / "_fixtures" / "__init__.py").write_text("", encoding="utf-8")
     shutil.copy2(real / "tests" / "_fixtures" / "pooled_hooks.py", tests_dir / "_fixtures")
     (tests_dir / "conftest.py").write_text(
         "from tests._fixtures.pooled_hooks import (\n"
-        "    flush_pooled_report, maybe_shuffle_items, record_collected_items, record_collectreport,\n"
+        "    begin_pooled_report, flush_pooled_report, maybe_shuffle_items, record_collected_items, record_collectreport,\n"
         "    record_logreport,\n"
         ")\n"
         "def pytest_collection_modifyitems(config, items):\n"
         "    maybe_shuffle_items(items)\n"
-        "    record_collected_items(items)\n"
+        "def pytest_sessionstart(session): begin_pooled_report()\n"
+        "def pytest_collection_finish(session): record_collected_items(session.items)\n"
         "def pytest_runtest_logreport(report): record_logreport(report)\n"
         "def pytest_collectreport(report): record_collectreport(report)\n"
         "def pytest_sessionfinish(session, exitstatus): flush_pooled_report()\n",
         encoding="utf-8",
     )
+    return root
+
+
+def _run_repo(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(root / "scripts" / "run_tests_parallel.py"), "-j", "2", "--paths", str(root / "tests"), *args],
+        cwd=root, env={**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONPATH": str(root)},
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+
+
+def test_pooled_runner_executes_batches_records_durations_and_reports_failures(tmp_path):
+    # Root + subdirectory with its own conftest fixture + pooled hooks wiring.
+    root = _runner_repo(tmp_path)
+    tests_dir = root / "tests"
+    sub_dir = tests_dir / "pkg" / "deep"
+    sub_dir.mkdir(parents=True)
     (sub_dir / "conftest.py").write_text(
         "import pytest\n@pytest.fixture\ndef deep_token(): return 'deep-ok'\n",
         encoding="utf-8",
@@ -122,16 +140,7 @@ def test_pooled_runner_executes_batches_records_durations_and_reports_failures(t
     failing = sub_dir / "test_deep_fail.py"
     failing.write_text("def test_planted_red_canary(): assert False, 'canary-boom'\n", encoding="utf-8")
 
-    env = {**os.environ, "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTHONPATH": str(root)}
-    res = subprocess.run(
-        [
-            sys.executable, str(scripts_dir / "run_tests_parallel.py"),
-            "--pooled", "--strict-pooled", "--shuffle", "42",
-            "--batch-size", "10", "-j", "2", "--file-retries", "0",
-            "--paths", str(tests_dir),
-        ],
-        cwd=root, env=env, capture_output=True, text=True, timeout=60, check=False,
-    )
+    res = _run_repo(root, "--pooled", "--strict-pooled", "--shuffle", "42", "--batch-size", "10", "--file-retries", "0")
     assert res.returncode == 1, res.stdout + res.stderr
     assert "test_planted_red_canary" in res.stdout and "canary-boom" in res.stdout, res.stdout
     durations = json.loads((root / "test_durations.json").read_text(encoding="utf-8-sig"))
@@ -139,6 +148,41 @@ def test_pooled_runner_executes_batches_records_durations_and_reports_failures(t
     assert "tests/pkg/deep/test_deep_ok.py" in durations
     assert "tests/pkg/deep/test_deep_env_cleared.py" in durations, res.stdout
     assert "tests/pkg/deep/test_deep_fail.py" not in durations
+
+
+@pytest.mark.parametrize("mode", [["--pooled"], ["--pooled", "--strict-pooled"], ["--no-pooled"]])
+@pytest.mark.parametrize("ending", ["os._exit(0)", "pytest.exit('done', returncode=0)"])
+def test_exit_status_zero_does_not_pass_a_file_that_never_finished(tmp_path, mode, ending):
+    root = _runner_repo(tmp_path)
+    (root / "tests" / "test_a_ok.py").write_text("def test_a(): pass\n", encoding="utf-8")
+    (root / "tests" / "test_b_ends.py").write_text(
+        f"import os\nimport pytest\ndef test_b(): {ending}\n", encoding="utf-8",
+    )
+    # Retries the batch's unproven files alone: the one that ended it must fail there too.
+    res = _run_repo(root, *mode)
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "✗ tests/test_b_ends.py" in res.stdout, res.stdout
+
+    (root / "tests" / "test_c_fails.py").write_text("def test_c(): assert False\n", encoding="utf-8")
+    res = _run_repo(root, *mode)
+    assert res.returncode == 1, res.stdout + res.stderr
+    assert "✗ tests/test_b_ends.py" in res.stdout, res.stdout
+    assert "✗ tests/test_c_fails.py" in res.stdout, res.stdout
+
+
+@pytest.mark.parametrize("mode", ["--pooled", "--no-pooled"])
+def test_files_that_run_nothing_still_pass(tmp_path, mode):
+    root = _runner_repo(tmp_path)
+    for name, text in {
+        "test_empty": "",
+        "test_deselected": "def test_other(): assert False\n",
+        "test_module_skip": "import pytest\npytest.skip('no', allow_module_level=True)\n",
+        "test_partly_selected": "def test_keep(): pass\ndef test_other(): assert False\n",
+    }.items():
+        (root / "tests" / f"{name}.py").write_text(text, encoding="utf-8")
+    res = _run_repo(root, mode, "--strict-pooled", "--file-retries", "0", "-k", "keep")
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "4 files, 1 tests passed, 0 failed, 1 skipped (" in res.stdout, res.stdout
 
 
 def test_real_conftest_hook_shuffles_items_when_wal_is_usable(monkeypatch):
@@ -208,16 +252,16 @@ def test_killed_batch_is_never_retried_and_worker_exception_fails_all_files(tmp_
     # 3. Nonzero batch exit with an unfinished file or all-clean entries never drops or double-counts files.
     rel1, rel2 = "tests/a/test_one.py", "tests/a/test_two.py"
     partial_report = {
-        rel1: {"collected": 3, "passed": 1, "failed": 0, "errors": 0, "skipped": 0, "duration_s": 0.2},
+        rel1: {"collected": 3, "finished": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0, "duration_s": 0.2},
     }
-    passed_rows, failed_files = rp._split_batch_outcomes(fake_runner, [f1, f2], 2, "interrupted", partial_report, 0.5, tmp_path)
+    passed_rows, failed_files = rp._split_batch_outcomes([f1, f2], 2, partial_report, tmp_path)
     assert passed_rows == []
     assert failed_files == [f1, f2]
 
     clean_report = {
-        rel1: {"collected": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0, "duration_s": 0.1},
-        rel2: {"collected": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0, "duration_s": 0.1},
+        rel1: {"collected": 1, "finished": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0, "duration_s": 0.1},
+        rel2: {"collected": 1, "finished": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0, "duration_s": 0.1},
     }
-    passed_rows, failed_files = rp._split_batch_outcomes(fake_runner, [f1, f2], 1, "session teardown error", clean_report, 0.3, tmp_path)
+    passed_rows, failed_files = rp._split_batch_outcomes([f1, f2], 1, clean_report, tmp_path)
     assert passed_rows == []
     assert failed_files == [f1, f2]

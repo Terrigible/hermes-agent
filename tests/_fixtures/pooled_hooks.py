@@ -25,8 +25,9 @@ def _report_path() -> Path | None:
     A test that empties ``os.environ`` (``patch.dict(os.environ, ..., clear=True)``) would
     otherwise switch its own file's accounting off: its results go unrecorded, the file reads
     as unfinished, and any other red in the batch drags it into a solo retry as a fake flake.
+    Popped, so a pytest process a test starts cannot write this session's report.
     """
-    raw = os.environ.get(_REPORT_PATH_ENV, "").strip()
+    raw = os.environ.pop(_REPORT_PATH_ENV, "").strip()
     return Path(raw) if raw else None
 
 
@@ -40,6 +41,7 @@ def _entry(rel: str) -> dict[str, Any]:
         {
             "duration_s": 0.0,
             "collected": 0,
+            "finished": 0,
             "passed": 0,
             "failed": 0,
             "errors": 0,
@@ -52,8 +54,18 @@ def _entry(rel: str) -> dict[str, Any]:
     )
 
 
+def begin_pooled_report() -> None:
+    """Leave an empty report until sessionfinish fills it: the runner reads it as an unfinished session."""
+    path = _report_path()
+    if path is not None:
+        path.touch()
+
+
 def record_collected_items(items: list[Any]) -> None:
-    """Record how many test items were collected per file so interrupted files are detected."""
+    """Record how many tests each file will run so interrupted files are detected.
+
+    Takes the final selection: counting before ``-k``/``-m`` deselect makes a finished file look unfinished.
+    """
     if _report_path() is None:
         return
     counts: dict[str, int] = {}
@@ -110,6 +122,8 @@ def record_logreport(report: Any) -> None:
             ent["failed_nodeids"].append(report.nodeid)
         elif outcome == "skipped" and when == "setup":
             ent["xfailed" if wasxfail else "skipped"] += 1
+    if when == "teardown":
+        ent["finished"] += 1
 
 
 def record_collectreport(report: Any) -> None:
@@ -119,12 +133,12 @@ def record_collectreport(report: Any) -> None:
     if not nodeid:
         return
     outcome = getattr(report, "outcome", "")
+    # An entry even when the file selects no tests: it proves the file was collected.
+    ent = _entry(_rel_file(nodeid))
     if outcome == "failed":
-        ent = _entry(_rel_file(nodeid))
         ent["collect_error"] = 1
         ent["failed_nodeids"].append(nodeid)
     elif outcome == "skipped":
-        ent = _entry(_rel_file(nodeid))
         ent["skipped"] += 1
 
 
