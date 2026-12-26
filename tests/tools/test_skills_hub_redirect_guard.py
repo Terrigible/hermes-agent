@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 import tools.skills_hub_http as hub_http
+from agent.deadline import DeadlineExpired
 from tools.skills_hub_github import GitHubAuth, GitHubSource
 from tools.skills_hub_models import _get_text
 from tools.skills_hub_sources import BrowseShSource
@@ -33,6 +34,22 @@ def transport(monkeypatch):
     monkeypatch.setattr(hub_http, "create_ssrf_safe_client", client)
     monkeypatch.setattr(hub_http.httpx, "get", plain_get)
     return routes, seen
+
+
+def test_lookup_clamps_http_timeout_and_does_not_leak_to_next_request(transport, fake_clock):
+    routes, seen = transport
+    url = "https://93.184.216.34/skill.md"
+    routes[url] = httpx.Response(200, text="skill")
+    fake_clock.install(hub_http)
+    with hub_http.hub_lookup_budget():
+        fake_clock.advance(27)
+        with hub_http.hub_lookup_budget():
+            assert _get_text(url, timeout=15) == "skill"
+        fake_clock.advance(4)
+        with pytest.raises(DeadlineExpired):
+            _get_text(url, timeout=15)
+    assert _get_text(url, timeout=15) == "skill"
+    assert [request.extensions["timeout"]["read"] for request in seen] == [3, 15]
 
 
 def test_browse_sh_skill_md_redirect_to_metadata_is_not_followed(transport):

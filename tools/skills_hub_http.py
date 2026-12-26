@@ -8,6 +8,7 @@ the module (``skills_hub_http._skills_hub_http_get``) so a test patch on this mo
 
 import logging
 import socket
+import time
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from typing import Any, Generator, Optional
@@ -15,6 +16,7 @@ from urllib.parse import urljoin
 
 import httpx
 
+from agent.deadline import DeadlineExpired
 from tools.website_policy import check_website_access
 from utils.url_safety import create_ssrf_safe_client, is_safe_url
 
@@ -25,6 +27,34 @@ _REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _MAX_SKILL_FETCH_REDIRECTS = 5
 # Default per-request timeout every one-shot hub GET used before pooling existed.
 _DEFAULT_HTTP_TIMEOUT = 20
+HUB_LOOKUP_TIMEOUT = 30.0
+_lookup_deadline: ContextVar[Optional[float]] = ContextVar("skills_hub_lookup_deadline", default=None)
+
+
+@contextmanager
+def hub_lookup_budget() -> Generator[None, None, None]:
+    """Short-name search, metadata probes and bundle fetches share one deadline."""
+    if _lookup_deadline.get() is not None:
+        yield
+        return
+    token = _lookup_deadline.set(time.monotonic() + HUB_LOOKUP_TIMEOUT)
+    try:
+        yield
+    finally:
+        _lookup_deadline.reset(token)
+
+
+def lookup_timeout(limit: Optional[float] = None) -> float:
+    """Clamp a request or wait to the remaining budget, including on retries."""
+    if limit is None:
+        limit = HUB_LOOKUP_TIMEOUT
+    deadline = _lookup_deadline.get()
+    if deadline is None:
+        return limit
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise DeadlineExpired("Skills Hub lookup", HUB_LOOKUP_TIMEOUT)
+    return min(limit, remaining)
 
 # An inspect resolves metadata and then the preview bundle through the same
 # source adapter. Keeping this context local to that operation lets httpx reuse
@@ -145,7 +175,7 @@ def _ssrf_safe_http_get(url: str, *, timeout: float = _DEFAULT_HTTP_TIMEOUT,
     with skills_hub_http_session():
         client = _skills_hub_http_client.get()
         assert client is not None
-        return client.get(url, timeout=timeout, headers=headers, params=params)
+        return client.get(url, timeout=lookup_timeout(timeout), headers=headers, params=params)
 
 
 def _guarded_http_get(url: str, *, timeout: float = _DEFAULT_HTTP_TIMEOUT,
@@ -194,7 +224,7 @@ def _guarded_http_stream(
             stack = ExitStack()
             try:
                 client = stack.enter_context(
-                    create_ssrf_safe_client(timeout=timeout, follow_redirects=False)
+                    create_ssrf_safe_client(timeout=lookup_timeout(timeout), follow_redirects=False)
                 )
                 response = stack.enter_context(
                     client.stream("GET", current_url, params=current_params)

@@ -205,6 +205,19 @@ class TestCreateProfile:
         assert (profile_dir / ".env").read_text(encoding="utf-8-sig").strip() == "KEY=val"
         assert (profile_dir / "SOUL.md").read_text(encoding="utf-8-sig") == "Be helpful."
 
+    @pytest.mark.parametrize("clone_kwargs", [{"clone_config": True}, {"clone_all": True}])
+    def test_clone_keeps_installs_without_copying_hub_index_cache(self, profile_env, clone_kwargs):
+        hub = profile_env / ".hermes" / "skills" / ".hub"
+        cache = hub / "index-cache"
+        cache.mkdir(parents=True)
+        (cache / "hermes-index.json").write_text('{"skills": []}')
+        (cache / "tap.json").write_text('["private"]')
+        (hub / "lock.json").write_text('{"installed": {"example": {}}}')
+
+        clone = create_profile("coder", no_alias=True, **clone_kwargs) / "skills" / ".hub"
+        assert json.loads((clone / "lock.json").read_text())["installed"] == {"example": {}}
+        assert not (clone / "index-cache").exists()
+
     def test_clone_config_copies_only_the_active_memory_providers_config(self, profile_env):
         """#120115: --clone carried ``memory.provider: hindsight`` but not hindsight's own config,
         so the clone booted with memory silently unavailable. Only the ACTIVE provider's
@@ -1310,17 +1323,6 @@ class TestRenameProfile:
 class TestExportImport:
     """Tests for export_profile() / import_profile()."""
 
-
-
-
-
-
-
-    # ---------------------------------------------------------------
-    # Default profile export / import
-    # ---------------------------------------------------------------
-
-
     def test_export_default_includes_profile_data(self, profile_env, tmp_path):
         """Profile data files end up in the archive (credentials excluded)."""
         # Write through HERMES_HOME, not get_profile_dir("default"): the latter resolves to the
@@ -1333,6 +1335,9 @@ class TestExportImport:
         mem_dir = default_dir / "memories"
         mem_dir.mkdir(exist_ok=True)
         (mem_dir / "MEMORY.md").write_text("remember this", encoding="utf-8")
+        cache = default_dir / "skills" / ".hub" / "index-cache"
+        cache.mkdir(parents=True)
+        (cache / "hermes-index.json").write_text('{"skills": []}')
 
         output = tmp_path / "export" / "default.tar.gz"
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -1345,6 +1350,7 @@ class TestExportImport:
         assert "default/.env" not in names  # credentials excluded
         assert "default/SOUL.md" in names
         assert "default/memories/MEMORY.md" in names
+        assert "default/skills/.hub/index-cache/hermes-index.json" not in names
 
 
     def test_export_default_handles_broken_symlinks(self, profile_env, tmp_path):

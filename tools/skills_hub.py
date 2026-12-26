@@ -74,7 +74,7 @@ def __getattr__(name: str):
 
 
 # ---------------------------------------------------------------------------
-# Shared index cache (used by every adapter)
+# Per-profile adapter caches (may include authenticated tap listings)
 # ---------------------------------------------------------------------------
 
 def _read_json_if_fresh(path: Path, ttl: float) -> Optional[Any]:
@@ -83,7 +83,7 @@ def _read_json_if_fresh(path: Path, ttl: float) -> Optional[Any]:
         if time.time() - path.stat().st_mtime > ttl:
             return None
         return json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
 
 
@@ -113,6 +113,14 @@ def _write_index_cache(key: str, data: Any) -> None:
 # ---------------------------------------------------------------------------
 # Hub state files: lock.json, taps.json, audit.log
 # ---------------------------------------------------------------------------
+
+def _hub_file_lock(path: Path, holder: threading.local, timeout: float):
+    """Let state writers and catalog readers handle lock contention separately."""
+    # health: allow PLC0415 -- importing auth adds ~60 ms to read-only hub imports and cache hits
+    from hermes_cli.auth import _file_lock
+    return _file_lock(path.with_name(path.name + ".lock"), holder, timeout,
+                      f"Timed out waiting for the skills hub state lock ({path})")
+
 
 class _JsonStateFile:
     """A JSON file under the hub dir with a fixed empty shape (``EMPTY``, deep-copied
@@ -144,14 +152,10 @@ class _JsonStateFile:
 
         An unusable lock (no flock on the filesystem, a wedged holder) degrades to an unlocked
         update rather than failing the install that triggered it."""
-        from hermes_cli.auth import _file_lock
         with ExitStack() as stack:
             try:
-                stack.enter_context(_file_lock(
-                    self.path.with_name(self.path.name + ".lock"), type(self)._LOCK_HOLDER, 10.0,
-                    f"Timed out waiting for the skills hub state lock ({self.path})",
-                ))
-            except (OSError, TimeoutError):
+                stack.enter_context(_hub_file_lock(self.path, type(self)._LOCK_HOLDER, 10.0))
+            except OSError:
                 logger.warning("Updating %s without its lock", self.path, exc_info=True)
             data = self._read()
             changed = mutate(data)
