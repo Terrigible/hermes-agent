@@ -1,4 +1,7 @@
 from argparse import Namespace
+import os
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from io import StringIO
@@ -113,6 +116,25 @@ def test_do_list_platform_env_is_ignored(three_source_env, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+
+
+def test_empty_install_set_needs_no_registry_or_scanner(tmp_path):
+    # A fresh interpreter keeps imports from unrelated tests out of the startup path.
+    probe = """
+import sys
+from hermes_cli.skills_hub import do_check
+from tools.skills_hub import HubLockFile
+
+do_check()
+HubLockFile().save({"version": 1, "installed": {"other": {"source": "github"}}})
+do_check(name="missing")
+assert "tools.skills_hub_search" not in sys.modules
+assert "tools.skills_guard" not in sys.modules
+"""
+    run = subprocess.run([sys.executable, "-c", probe], env={**os.environ, "HERMES_HOME": str(tmp_path)},
+                         capture_output=True, text=True, timeout=30, check=False)
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.count("No hub-installed skills to check") == 2
 
 
 def test_check_for_skill_updates_does_not_fall_back_across_registries(tmp_path, monkeypatch):

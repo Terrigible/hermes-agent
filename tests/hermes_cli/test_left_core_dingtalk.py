@@ -252,7 +252,7 @@ def test_no_channels_install_takes_the_labs_plugin_for_a_set_up_dingtalk_home(mo
     entry = PluginCatalogEntry(name="dingtalk", repo="https://github.com/NousResearch/hermes-labs-plugins",
                                sha="1" * 40, description="DingTalk.", maintainer="Nous Research", tier="community",
                                category="platform")
-    monkeypatch.setattr(plugin_catalog, "load_catalog_live", lambda: [entry])
+    monkeypatch.setattr(plugin_catalog, "load_catalog_live", lambda category="": [entry])
     monkeypatch.setattr(plugin_catalog, "load_catalog", lambda *a, **k: [entry])
     monkeypatch.delenv("HERMES_DISABLE_LAZY_INSTALLS", raising=False)
     monkeypatch.setattr(pci, "dashboard_install_plugin", lambda *a, **k: pytest.fail("Labs code installed from a list"))

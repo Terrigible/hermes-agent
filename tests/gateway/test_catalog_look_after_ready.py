@@ -65,7 +65,7 @@ def fleet(tmp_path, monkeypatch):
 
     def download(_httpx):
         state.downloads.append(1)
-        return json.dumps(state.published).encode()
+        return state.published
 
     def install_defaults(home, *, say, entries):
         state.installs.append((home, [entry.name for entry in entries]))

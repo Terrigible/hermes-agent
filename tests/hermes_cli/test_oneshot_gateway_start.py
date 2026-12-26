@@ -47,9 +47,11 @@ def test_prefetched_version_info_is_resolved_once_and_shared(monkeypatch, tmp_pa
     monkeypatch.setattr(version_info, "_stamp_or_none", lambda: None)
     monkeypatch.setattr(version_info, "_resolve_repo_dir", lambda: Path(tmp_path))
     entered, release, calls = threading.Event(), threading.Event(), []
+    workers = []
     answer = version_info.VersionInfo("1.2.3", "1.2.3", 0, "a" * 40, "main", "git", False, 1)
 
     def slow_git(repo_dir, **_kw):
+        workers.append(threading.current_thread())
         calls.append(repo_dir)
         entered.set()
         assert release.wait(10)
@@ -63,10 +65,36 @@ def test_prefetched_version_info_is_resolved_once_and_shared(monkeypatch, tmp_pa
     reader.start()
     release.set()
     reader.join(10)
+    # The reader can finish before the prefetch worker releases its reservation.
+    workers[0].join(10)
+    assert not workers[0].is_alive()
     assert got == [answer] and calls == [Path(tmp_path)]
     assert version_info.get_code_identity()["sha"] == "a" * 40 and calls == [Path(tmp_path)]
     version_info.prefetch_version_info()  # already resolved: no second thread, no second git walk
     assert calls == [Path(tmp_path)]
+
+
+def test_prefetch_reserves_one_worker_even_before_it_runs(monkeypatch):
+    """A failed start allows a retry, then overlapping catalog loads share the queued worker."""
+    monkeypatch.setattr(version_info, "_PREFETCH_LOCK", threading.Lock())
+    monkeypatch.setattr(version_info, "_cached_version_info", None)
+    monkeypatch.setattr(version_info, "_stamp_or_none", lambda: SimpleNamespace(base_version="1.2.3"))
+    attempts = []
+
+    class Deferred(threading.Thread):
+        def start(self):
+            attempts.append(self)
+            if len(attempts) == 1:
+                raise RuntimeError("cannot start a new thread")
+
+    monkeypatch.setattr(version_info, "threading", SimpleNamespace(Thread=Deferred))
+    version_info.prefetch_version_info()
+    assert len(attempts) == 1
+    version_info.prefetch_version_info()
+    version_info.prefetch_version_info()
+    assert len(attempts) == 2
+    attempts[1].run()
+    assert version_info.get_version_info().base_version == "1.2.3"
 
 
 def test_a_failed_prefetch_leaves_the_first_reader_to_resolve(monkeypatch, tmp_path):
