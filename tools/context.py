@@ -131,6 +131,11 @@ class InterruptibleEvent(threading.Event):
         with self._changed:
             self._changed.notify_all()
 
+    def wait_for_tool(self, timeout: float) -> None:
+        """Wake the caller to recheck its signals without publishing a false completion."""
+        targets = _tool_wait_targets()
+        self._wait_for_signals(timeout, targets, targets)
+
     def wait_for_foreground(self, timeout: float, owner: int | None) -> bool:
         """Only the submitting thread's yield is consumed by a foreground shell.
         EOF wakes it once, even when the child keeps running with stdout closed.
@@ -225,6 +230,15 @@ def consume_yield(thread_id: int | None) -> bool:
             _yield_threads.discard(thread_id)
             return True
         return False
+
+
+def consume_tool_yield() -> bool:
+    """A steer to either the deadline worker or its owner releases the same wait."""
+    requested = False
+    for tid in _tool_wait_targets():
+        if consume_yield(tid):
+            requested = True
+    return requested
 
 
 def run_if_not_interrupted(callback: Callable[[], None]) -> bool:

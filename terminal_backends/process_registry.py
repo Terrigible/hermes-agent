@@ -46,6 +46,7 @@ from terminal_backends.process_registry_env_log import (
     fallback_exit_code, log_delta_command, parse_log_delta_reply, unreachable_tick)
 from terminal_backends.process_registry_wsl import _is_wsl_launcher_command
 from terminal_backends.process_registry_wait import ProcessLingerMixin, max_wait_timeout
+from tools import context as tool_context
 from tools.process_registry_stdin import send_pty_eof, write_pty
 
 logger = logging.getLogger(__name__)
@@ -186,7 +187,7 @@ class ProcessSession:
     _watch_cooldown_until: float = field(default=0.0, repr=False)
     _watch_strike_candidate: bool = field(default=False, repr=False)
     _watch_consecutive_strikes: int = field(default=0, repr=False)
-    _completion_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _completion_event: tool_context.InterruptibleEvent = field(default_factory=tool_context.InterruptibleEvent, repr=False)
     _finish_claimed: bool = field(default=False, repr=False)
     _receipt_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     # The last stop of ``systemd_unit`` failed, so its descendants may still be alive; bulk
@@ -1563,8 +1564,6 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
         mid-turn user message (steer/redirect → ``request_yield``) releases the wait.
         ``timeout`` defaults to (and is clamped by) TERMINAL_TIMEOUT. Returns a dict
         with status exited|timeout|interrupted|not_found|error and an output snapshot."""
-        from tools.context import consume_yield as _consume_yield, is_interrupted as _is_interrupted
-
         max_timeout = max_wait_timeout()
         # The schema says minimum=1 but not every caller enforces it; timeout=0 is
         # falsy and would silently fall through to the default wait.
@@ -1588,11 +1587,11 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             if session.exited and not self._reader_finalizing(session):
                 self._completion_consumed.add(session.id)
                 result = self._exit_snapshot(session, "exited")
-            elif _is_interrupted():
+            elif tool_context.is_interrupted():
                 result = {
                     "status": "interrupted", "command": session.command, "output": output_tail(session, 1000),
                     "note": "User sent a new message -- wait interrupted"}
-            elif _consume_yield(threading.current_thread().ident):
+            elif tool_context.consume_tool_yield():
                 # A steer/redirect landed mid-turn: redirect() asks tool workers to YIELD so
                 # the user's message is delivered instead of parked behind this wait. The
                 # process is untouched and still notify-tracked; the model should read the
@@ -1609,7 +1608,7 @@ class ProcessRegistry(ProcessTerminationMixin, ProcessCheckpointMixin, ProcessOu
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            session._completion_event.wait(timeout=min(1.0, remaining))
+            session._completion_event.wait_for_tool(timeout=min(1.0, remaining))
         result = {
             "status": "timeout", "command": session.command, "output": output_tail(session, 1000),
             # Not a failure — models re-issued identical waits after misreading this as an error.
