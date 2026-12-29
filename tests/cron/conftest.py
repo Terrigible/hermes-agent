@@ -19,6 +19,15 @@ from uuid import uuid4
 import pytest
 
 
+@pytest.fixture
+def cleanup_cron_pools(monkeypatch):
+    """Join tick workers before monkeypatch restores the job handlers and profile home."""
+    from cron.scheduler import _shutdown_parallel_pool
+
+    yield
+    _shutdown_parallel_pool()
+
+
 @pytest.fixture()
 def make_cron_provider():
     """Factory for minimal CronScheduler test doubles.
